@@ -6,7 +6,7 @@
 
 **Native Android SIP / VoIP Dialer with Automatic JioFiber & JioAirFiber Provisioning**
 
-*Open-source JioJoin alternative built in 100% pure Kotlin & Jetpack Compose — make and receive HD Voice (`AMR-WB`) landline calls from your Android phone over Wi-Fi.*
+*Open-source JioJoin alternative built in 100% pure Kotlin( i think i should use c++ lib ) & Jetpack Compose — make and receive HD Voice (`AMR-WB`) landline calls from your Android phone over Wi-Fi.*
 
 [![Latest Release](https://img.shields.io/github/v/release/ap415274-cmyk/JioCall?label=Release&color=1A73E8&style=flat-square)](https://github.com/ap415274-cmyk/JioCall/releases/latest)
 [![GitHub Downloads](https://img.shields.io/github/downloads/ap415274-cmyk/JioCall/total?label=Downloads&color=2E7D32&style=flat-square)](https://github.com/ap415274-cmyk/JioCall/releases)
