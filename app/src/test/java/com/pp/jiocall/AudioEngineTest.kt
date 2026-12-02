@@ -247,4 +247,56 @@ class AudioEngineTest {
         assertEquals(320, out16.size)
         assertTrue(out16.maxOf { kotlin.math.abs(it.toInt()) } > 5000)
     }
+
+    @Test
+    fun jitterBufferPushFramesUnpacksMultiFramePacketsWithoutSeqCollision() {
+        val jb = RtpJitterBuffer(minPrefillFrames = 2, maxCapacityFrames = 24)
+        jb.pushFrames(
+            seqRaw = 10,
+            timestamp = 1600L,
+            codec = Codec.AMR_NB,
+            frames = listOf(byteArrayOf(1), byteArrayOf(2), byteArrayOf(3)),
+        )
+        jb.pushFrames(
+            seqRaw = 11,
+            timestamp = 2080L,
+            codec = Codec.AMR_NB,
+            frames = listOf(byteArrayOf(4), byteArrayOf(5), byteArrayOf(6)),
+        )
+        val popped = (1..6).map { (jb.popNext() as RtpJitterBuffer.PopResult.Frame).packet }
+        assertEquals(listOf(1, 2, 3, 4, 5, 6), popped.map { it.frame[0].toInt() })
+        assertEquals(listOf(1600L, 1760L, 1920L, 2080L, 2240L, 2400L), popped.map { it.timestamp })
+        assertEquals(0L, jb.totalLost)
+    }
+
+    @Test
+    fun jitterBufferDiscardsLatePacketWhenQueueIsEmptyAndResyncsDtxGap() {
+        val jb = RtpJitterBuffer(minPrefillFrames = 1, maxCapacityFrames = 16)
+        jb.pushFrames(50, 8000L, Codec.AMR_NB, listOf(byteArrayOf(50)))
+        jb.pushFrames(51, 8160L, Codec.AMR_NB, listOf(byteArrayOf(51)))
+        assertEquals(50, (jb.popNext() as RtpJitterBuffer.PopResult.Frame).packet.seq)
+        assertEquals(51, (jb.popNext() as RtpJitterBuffer.PopResult.Frame).packet.seq)
+
+        // Late packet behind nextSeq=52 while queue is empty must be dropped
+        jb.pushFrames(50, 8000L, Codec.AMR_NB, listOf(byteArrayOf(99)))
+        assertTrue(jb.popNext() !is RtpJitterBuffer.PopResult.Frame)
+
+        // DTX/SID talkspurt jump of 8000 samples with contiguous seq=52 must not count loss
+        jb.pushFrames(52, 16000L, Codec.AMR_NB, listOf(byteArrayOf(52)))
+        val next = jb.popNext() as RtpJitterBuffer.PopResult.Frame
+        assertEquals(52, next.packet.seq)
+        assertEquals(0L, jb.totalLost)
+    }
+
+    @Test
+    fun jitterBufferAbsorbs260msBurstWithoutTrimmingSpeechFrames() {
+        val jb = RtpJitterBuffer()
+        for (seq in 1..13) {
+            jb.pushFrames(seq, seq * 320L, Codec.AMR_WB, listOf(byteArrayOf(seq.toByte())))
+        }
+        val popped = (1..13).map { (jb.popNext() as RtpJitterBuffer.PopResult.Frame).packet.seq }
+        assertEquals((1..13).toList(), popped)
+        assertEquals(0L, jb.totalTrimmed)
+        assertEquals(0L, jb.totalLost)
+    }
 }

@@ -16,6 +16,7 @@ import com.pp.jiocall.R
 import com.pp.jiocall.data.Account
 import com.pp.jiocall.data.AppSettings
 import com.pp.jiocall.data.CallLogEntry
+import com.pp.jiocall.data.ContactItem
 import com.pp.jiocall.data.Store
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +74,8 @@ class SipEngine(private val context: Context, private val store: Store) {
     @Volatile private var speakerOn = false
 
     var onCredentialRefresh: (suspend (accountId: Long, force: Boolean) -> Unit)? = null
+    var contactsProvider: () -> List<ContactItem> = { store.loadContacts() }
+    var onCallLogged: (() -> Unit)? = null
 
     val statuses = MutableStateFlow<Map<Long, AccountStatus>>(emptyMap())
     val call = MutableStateFlow<CallSnapshot?>(null)
@@ -179,8 +182,9 @@ class SipEngine(private val context: Context, private val store: Store) {
         speaker.value = speakerOn
         agent.setSpeaker(speakerOn)
         val selectedSpeaker = speakerOn
+        val contacts = contactsProvider()
         // Promote CallService to PHONE_CALL | MICROPHONE before INVITE/183 starts AudioRecord.
-        val preDialName = com.pp.jiocall.data.PhoneUtils.resolveName(number, store.loadContacts()) ?: number
+        val preDialName = com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts) ?: number
         CallService.showOngoing(context, preDialName.ifEmpty { "Call" }, "Dialing…", 0L, false, speakerOn)
 
         val call = agent.dial(number) ?: run {
@@ -188,8 +192,8 @@ class SipEngine(private val context: Context, private val store: Store) {
             return "Could not start the call"
         }
         if (call.remoteName.isBlank()) {
-            val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, store.loadContacts())
-                ?: com.pp.jiocall.data.PhoneUtils.resolveName(number, store.loadContacts())
+            val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, contacts)
+                ?: com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts)
             if (resolved != null) call.remoteName = resolved
         }
         if (call.state == CallState.ENDED || call.state == CallState.FAILED) {
@@ -231,6 +235,7 @@ class SipEngine(private val context: Context, private val store: Store) {
 
             val currentActive = active
             if (currentActive != null && currentActive.answered) {
+                currentActive.onNativeMediaPause?.invoke() ?: currentActive.media?.pauseMedia()
                 agentFor(currentActive)?.setHold(currentActive, true)
                 secondary = currentActive
                 secondaryCall.value = toSnapshot(currentActive)
@@ -267,6 +272,7 @@ class SipEngine(private val context: Context, private val store: Store) {
             val currentActive = active ?: return
             val other = secondary ?: return
             if (!currentActive.answered || !other.answered) return
+            currentActive.onNativeMediaPause?.invoke() ?: currentActive.media?.pauseMedia()
             agentFor(currentActive)?.setHold(currentActive, true)
             agentFor(other)?.setHold(other, false)
             active = other
@@ -479,7 +485,7 @@ class SipEngine(private val context: Context, private val store: Store) {
                 }
                 Log.i("JioCall", "INCOMING CALL WAITING: ${call.remoteNumber}")
                 if (call.remoteName.isBlank()) {
-                    val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, store.loadContacts())
+                    val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, contactsProvider())
                     if (resolved != null) call.remoteName = resolved
                 }
                 secondary = call
@@ -494,7 +500,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         }
         Log.i("JioCall", "INCOMING ${call.remoteNumber} (name=${call.remoteName}, sdp=${call.latestRemoteSdp != null})")
         if (call.remoteName.isBlank()) {
-            val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, store.loadContacts())
+            val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, contactsProvider())
             if (resolved != null) call.remoteName = resolved
         }
         speakerOn = settings.speakerphone
@@ -583,10 +589,12 @@ class SipEngine(private val context: Context, private val store: Store) {
                     if (synchronized(lock) { active == null }) {
                         runCatching {
                             val manager = context.getSystemService(AudioManager::class.java)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                manager?.clearCommunicationDevice()
+                            if (manager != null && manager.mode != AudioManager.MODE_RINGTONE) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    manager.clearCommunicationDevice()
+                                }
+                                manager.mode = AudioManager.MODE_NORMAL
                             }
-                            manager?.mode = AudioManager.MODE_NORMAL
                         }
                     }
                 }
@@ -615,7 +623,7 @@ class SipEngine(private val context: Context, private val store: Store) {
                         delay(1000)
                         val current = active ?: break
                         if (current.answered) {
-                            quality.value = current.media?.getQuality()
+                            quality.value = current.qualityProvider?.invoke() ?: current.media?.getQuality()
                         }
                     }
                 }
@@ -637,7 +645,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         recordingPath = call.recordingPath,
         startedAt = call.startedAt,
         error = call.error,
-        quality = if (call.answered) call.media?.getQuality() else null,
+        quality = if (call.answered) (call.qualityProvider?.invoke() ?: call.media?.getQuality()) else null,
     )
 
     private fun publish(call: SipCall) {
@@ -686,7 +694,7 @@ class SipEngine(private val context: Context, private val store: Store) {
             0
         }
         val name = call.remoteName.ifEmpty {
-            com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, store.loadContacts()).orEmpty()
+            com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, contactsProvider()).orEmpty()
         }
         store.addCall(
             CallLogEntry(
@@ -700,6 +708,7 @@ class SipEngine(private val context: Context, private val store: Store) {
                 recordingPath = call.recordingPath,
             ),
         )
+        runCatching { onCallLogged?.invoke() }
     }
 
     private fun playRingtone() {

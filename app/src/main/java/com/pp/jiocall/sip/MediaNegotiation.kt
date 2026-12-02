@@ -35,7 +35,8 @@ internal data class MediaPlan(
  * on pt 96 while we transmitted AMR-WB on 110 — neither party heard the other.
  */
 internal fun chooseCodec(offered: List<Codec>, remote: Sdp.Remote): Codec? =
-    remote.codecs.values.firstOrNull { it in offered }
+    remote.payloads.mapNotNull { remote.codecs[it] }.firstOrNull { it in offered }
+        ?: remote.codecs.values.firstOrNull { it in offered }
 
 internal fun planMedia(
     remote: Sdp.Remote,
@@ -44,7 +45,9 @@ internal fun planMedia(
     fallbackHost: String,
 ): MediaPlan? {
     val codec = chooseCodec(offered, remote) ?: return null
-    val remotePt = remote.codecs.entries.firstOrNull { it.value == codec }?.key ?: codec.pt
+    val remotePt = remote.payloads.firstOrNull { remote.codecs[it] == codec }
+        ?: remote.codecs.entries.firstOrNull { it.value == codec }?.key
+        ?: codec.pt
     // A peer that names 0.0.0.0 (hold, or a re-offer from a proxy) has no
     // usable media address: the signalling host is the only way in.
     val remoteHost = if (remote.address.isBlank() || remote.address == "0.0.0.0") {
@@ -56,14 +59,16 @@ internal fun planMedia(
     // pjmedia's AMR factory defaults the same way.
     val octetAligned = if (codec.isAmr) (amrOctetAligned ?: (remote.octetAligned[remotePt] == true)) else false
     val explicitAlign = remote.octetAligned.containsKey(remotePt)
+    val matchedDtmfPt = remote.dtmfPts[codec.clockRate] ?: remote.dtmfPt ?: if (codec == Codec.AMR_WB) 120 else Sdp.DTMF_PT
+    val matchedDtmfRate = if (remote.dtmfPts.containsKey(codec.clockRate)) codec.clockRate else (remote.dtmfRate ?: codec.clockRate)
     return MediaPlan(
         codec = codec,
         payloadType = remotePt,
         host = remoteHost,
         port = remote.port,
         octetAligned = octetAligned,
-        dtmfPt = remote.dtmfPt ?: if (codec == Codec.AMR_WB) 120 else Sdp.DTMF_PT,
-        dtmfRate = remote.dtmfRate ?: codec.clockRate,
+        dtmfPt = matchedDtmfPt,
+        dtmfRate = matchedDtmfRate,
         remote = remote,
         modeSet = remote.modeSets[remotePt],
         explicitOctetAligned = amrOctetAligned != null || explicitAlign,

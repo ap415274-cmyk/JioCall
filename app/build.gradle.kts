@@ -26,10 +26,20 @@ android {
         applicationId = "com.pp.jiocall"
         minSdk = 28
         targetSdk = 37
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     val releaseStorePath = signingProp("RELEASE_KEYSTORE_PATH", "storeFile")

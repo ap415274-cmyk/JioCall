@@ -84,8 +84,9 @@ fun SettingsScreen(
         isDnd: Boolean = dnd,
         isCallWaiting: Boolean = callWaiting,
         isForwarding: Boolean = forwarding,
+        commitDrafts: Boolean = false,
     ): AppSettings = AppSettings(
-        audioCodecs = codecs,
+        audioCodecs = if (commitDrafts) codecs else settings.audioCodecs,
         speakerphone = speaker,
         echoCancellation = echoCancel,
         ringtone = playRingtone,
@@ -97,8 +98,8 @@ fun SettingsScreen(
         dnd = isDnd,
         callWaiting = isCallWaiting,
         forwarding = isForwarding,
-        forwardingNumber = forwardingNumber.trim(),
-        customDialPlan = dialPlan,
+        forwardingNumber = if (commitDrafts) forwardingNumber.trim() else settings.forwardingNumber,
+        customDialPlan = if (commitDrafts) dialPlan else settings.customDialPlan,
     )
 
     Surface(
@@ -186,7 +187,7 @@ fun SettingsScreen(
             forwarding = it
             if (!it || forwardingNumber.isNotBlank()) {
                 validationError = null
-                onSave(buildSettings(isForwarding = it))
+                onSave(buildSettings(isForwarding = it).copy(forwardingNumber = forwardingNumber.trim()))
             } else {
                 validationError = "Enter a forwarding number and tap Save settings."
             }
@@ -347,7 +348,7 @@ fun SettingsScreen(
                     validationError = "Enter a forwarding number or turn off Call Forwarding."
                 } else {
                     validationError = null
-                    onSave(buildSettings())
+                    onSave(buildSettings(commitDrafts = true))
                     Toast.makeText(context, "Settings saved", Toast.LENGTH_SHORT).show()
                 }
             },

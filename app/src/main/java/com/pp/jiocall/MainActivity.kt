@@ -67,6 +67,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
@@ -116,7 +117,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val viewModel: AppViewModel = viewModel()
             val settings by viewModel.settings.collectAsStateWithLifecycle()
-            JioCallTheme(darkTheme = settings.darkMode) {
+            JioCallTheme(darkTheme = settings.darkMode, manageSystemBars = false) {
                 val context = LocalContext.current
                 val permissions = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),
@@ -208,7 +209,33 @@ private fun MainContent(
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
     val pagerScope = rememberCoroutineScope()
-    var route by remember { mutableStateOf<Route?>(null) }
+    val routeSaver = remember {
+        Saver<Route?, List<String>>(
+            save = { r ->
+                when (r) {
+                    null -> emptyList()
+                    Route.Connect -> listOf("connect")
+                    Route.Accounts -> listOf("accounts")
+                    Route.Settings -> listOf("settings")
+                    Route.Diagnostics -> listOf("diagnostics")
+                    is Route.Editor -> listOf("editor", r.account.toJson().toString(), r.isNew.toString())
+                }
+            },
+            restore = { saved ->
+                when (saved.firstOrNull()) {
+                    "connect" -> Route.Connect
+                    "accounts" -> Route.Accounts
+                    "settings" -> Route.Settings
+                    "diagnostics" -> Route.Diagnostics
+                    "editor" -> runCatching {
+                        Route.Editor(Account.fromJson(org.json.JSONObject(saved[1])), saved[2].toBoolean())
+                    }.getOrNull()
+                    else -> null
+                }
+            },
+        )
+    }
+    var route by rememberSaveable(stateSaver = routeSaver) { mutableStateOf<Route?>(null) }
     var isCallMinimized by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val hasActiveCall = call != null

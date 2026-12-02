@@ -51,6 +51,7 @@ object Sdp {
         val sendOnly: Boolean,
         val recvOnly: Boolean,
         val inactive: Boolean,
+        val dtmfPts: Map<Int, Int> = emptyMap(),
     )
 
     /**
@@ -112,9 +113,10 @@ object Sdp {
         sessionId: Long,
     ): String? {
         val parsed = parse(remoteOffer) ?: return null
-        val dtmfPt = parsed.dtmfPt
-        // An answer may only list a format the offer listed.
         val offeredPts = parsed.payloads.toSet()
+        val hasRemoteDtmf = parsed.dtmfPts.isNotEmpty() || parsed.dtmfPt != null
+        val dtmfPt = if (hasRemoteDtmf && plan.dtmfPt in offeredPts) plan.dtmfPt else null
+        // An answer may only list a format the offer listed.
         if (plan.payloadType !in offeredPts) return null
 
         val ptList = mutableListOf(plan.payloadType)
@@ -160,7 +162,7 @@ object Sdp {
             }
         }
         if (dtmfPt != null) {
-            val rate = parsed.dtmfRate ?: plan.codec.clockRate
+            val rate = plan.dtmfRate
             builder.append("a=rtpmap:$dtmfPt telephone-event/$rate\r\n")
             builder.append("a=fmtp:$dtmfPt 0-15\r\n")
         }
@@ -195,10 +197,13 @@ object Sdp {
         val modeSets = mutableMapOf<Int, Set<Int>>()
         var dtmfPt: Int? = null
         var dtmfRate: Int? = null
+        val dtmfPts = mutableMapOf<Int, Int>()
         var sendOnly = false
         var recvOnly = false
         var inactive = false
         var inAudio = false
+        var seenAnyMedia = false
+        var hasActiveAudio = false
 
         for (raw in body.split("\r\n", "\n")) {
             val line = raw.trim()
@@ -206,17 +211,27 @@ object Sdp {
                 line.startsWith("c=") -> {
                     val parts = line.removePrefix("c=").split(' ')
                     if (parts.size >= 3) {
-                        connectionAddress = parts[2].substringBefore('/')
-                        if (inAudio || address.isEmpty()) address = connectionAddress
+                        val conn = parts[2].substringBefore('/')
+                        if (inAudio) {
+                            connectionAddress = conn
+                            address = conn
+                        } else if (!seenAnyMedia && address.isEmpty()) {
+                            connectionAddress = conn
+                            address = conn
+                        }
                     }
                 }
 
                 line.startsWith("m=") -> {
+                    seenAnyMedia = true
                     val parts = line.removePrefix("m=").split(' ')
-                    if (parts.firstOrNull() == "audio") {
+                    if (parts.firstOrNull() == "audio" && !hasActiveAudio) {
+                        val portVal = parts.getOrNull(1)?.toIntOrNull() ?: -1
                         inAudio = true
-                        mediaPort = parts.getOrNull(1)?.toIntOrNull() ?: -1
+                        mediaPort = portVal
+                        payloads.clear()
                         payloads += parts.drop(3).mapNotNull { it.toIntOrNull() }
+                        if (portVal > 0) hasActiveAudio = true
                     } else {
                         inAudio = false
                     }
@@ -230,6 +245,7 @@ object Sdp {
                     val clock = rest.substringAfter(' ', "").split('/').getOrNull(1)?.toIntOrNull()
                     if (name.isNotEmpty() && clock != null) {
                         if (name.equals("telephone-event", ignoreCase = true)) {
+                            dtmfPts.putIfAbsent(clock, pt)
                             dtmfPt = pt
                             dtmfRate = clock
                         } else {
@@ -258,10 +274,22 @@ object Sdp {
                     }
                 }
 
-                line == "a=sendonly" -> if (inAudio) sendOnly = true
-                line == "a=recvonly" -> if (inAudio) recvOnly = true
-                line == "a=inactive" -> if (inAudio) inactive = true
-                line == "a=sendrecv" -> {
+                line == "a=sendonly" -> if (inAudio || !seenAnyMedia) {
+                    sendOnly = true
+                    recvOnly = false
+                    inactive = false
+                }
+                line == "a=recvonly" -> if (inAudio || !seenAnyMedia) {
+                    recvOnly = true
+                    sendOnly = false
+                    inactive = false
+                }
+                line == "a=inactive" -> if (inAudio || !seenAnyMedia) {
+                    inactive = true
+                    sendOnly = false
+                    recvOnly = false
+                }
+                line == "a=sendrecv" -> if (inAudio || !seenAnyMedia) {
                     sendOnly = false
                     recvOnly = false
                     inactive = false
@@ -279,7 +307,7 @@ object Sdp {
                 8 -> codecs[pt] = Codec.PCMA
             }
         }
-        return Remote(address, mediaPort, payloads, codecs, octetAligned, modeSets, dtmfPt, dtmfRate, sendOnly, recvOnly, inactive)
+        return Remote(address, mediaPort, payloads, codecs, octetAligned, modeSets, dtmfPt, dtmfRate, sendOnly, recvOnly, inactive, dtmfPts)
     }
 
     private val MODE_SET_REGEX = Regex("""mode-set\s*=\s*([0-9,\s]+)""", RegexOption.IGNORE_CASE)

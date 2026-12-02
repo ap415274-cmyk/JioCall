@@ -4,9 +4,9 @@
 
 # JioCall
 
-**Native Android SIP / VoIP Dialer with Automatic JioFiber & JioAirFiber Provisioning**
+**Native Android SIP / VoIP Dialer with PJSIP 2.17 (`libpjsua2.so`) & Automatic JioFiber / JioAirFiber Provisioning**
 
-*Open-source JioJoin alternative built in 100% pure Kotlin( i think i should use c++ lib ) & Jetpack Compose — make and receive HD Voice (`AMR-WB`) landline calls from your Android phone over Wi-Fi.*
+*Open-source JioJoin alternative built with **native C/C++ PJSIP (`PJSUA2 2.17`)**, **Kotlin**, and **Jetpack Compose** — make and receive landline VoIP calls (`AMR` / `PCMA` / `PCMU`) from your Android phone over Wi-Fi.*
 
 [![Latest Release](https://img.shields.io/github/v/release/ap415274-cmyk/JioCall?label=Release&color=1A73E8&style=flat-square)](https://github.com/ap415274-cmyk/JioCall/releases/latest)
 [![GitHub Downloads](https://img.shields.io/github/downloads/ap415274-cmyk/JioCall/total?label=Downloads&color=2E7D32&style=flat-square)](https://github.com/ap415274-cmyk/JioCall/releases)
@@ -16,7 +16,7 @@
 [![Android API](https://img.shields.io/badge/Android-9.0%2B%20(API%2028)-3DDC84?style=flat-square&logo=android&logoColor=white)](app/build.gradle.kts)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](gradle/libs.versions.toml)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](gradle/libs.versions.toml)
-[![Pure Kotlin](https://img.shields.io/badge/Native%20NDK-None%20Required-orange?style=flat-square)](#tech-stack--requirements)
+[![PJSIP](https://img.shields.io/badge/Native%20Engine-PJSIP%202.17%20(libpjsua2)-orange?style=flat-square)](#tech-stack--requirements)
 
 [Download APK](#download--install) •
 [Screenshots](#screenshots) •
@@ -36,8 +36,8 @@
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.3-release.apk`](releases/JioCall-v1.3-release.apk)).
-2. Install on Android **9.0 (API 28)** or newer.
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.4-release.apk`](releases/JioCall-v1.4-release.apk)).
+2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
    - **Permanent (`wifi`)**: One-time OTP verification sent to your registered mobile number.
@@ -52,7 +52,7 @@
   <tr>
     <td align="center"><b>T9 Dialer & Status</b></td>
     <td align="center"><b>Incoming Call Controls</b></td>
-    <td align="center"><b>Active HD / AMR Call</b></td>
+    <td align="center"><b>Active AMR / VoIP Call</b></td>
   </tr>
   <tr>
     <td><img src="docs/screenshots/dialer.png" width="240" alt="JioCall Dialer Screen" /></td>
@@ -71,16 +71,13 @@
 - **Both credential modes supported**: Instant **Temporary (`eth`)** credentials with automatic background renewal, or OTP-verified **Permanent (`wifi`)** registration.
 - **Router whitelisting compliant**: Generates deterministic device MAC + `+sip.instance` UUID headers required by Jio ONT SIP proxies (`port 5068` over TLS).
 
-### Pure Kotlin SIP & Real-Time VoIP Engine
-- **Custom RFC 3261 signaling**: `UDP`, `TCP`, and `TLS` transports, MD5 Digest authentication, `REGISTER` refresh, NAT keep-alives, Hold, Call Waiting, Call Forwarding (`302`), Do Not Disturb (`486 Busy Here`), Caller ID hiding (`Privacy: id`), and Linksys/Cisco [`DialPlan`](app/src/main/java/com/pp/jiocall/sip/DialPlan.kt) rewrite rules.
-- **HD Voice & Multi-Codec Support**: Negotiates **AMR-WB (`16 kHz`)**, **AMR-NB (`8 kHz`)**, **PCMA (`G.711 A-law`)**, and **PCMU (`G.711 μ-law`)** with single-codec SDP answering ([`MediaNegotiation`](app/src/main/java/com/pp/jiocall/sip/MediaNegotiation.kt), [`Sdp`](app/src/main/java/com/pp/jiocall/sip/Sdp.kt)).
-- **RFC 4867 AMR Framing**: Full Bandwidth-Efficient (`BE`) and Octet-Aligned (`OA`) packing/unpacking with dynamic Codec Mode Request (`CMR`) adaptation ([`AmrFraming`](app/src/main/java/com/pp/jiocall/sip/AmrFraming.kt)).
-- **Tuned Audio Pipeline**:
-  - Deterministic Google Codec2 / OMX AMR `MediaCodec` selection ([`AmrCodec`](app/src/main/java/com/pp/jiocall/sip/AmrCodec.kt)) to prevent vendor hardware codec distortion.
-  - Adaptive jitter buffer, waveform PLC, and cached Blackman-sinc resampler ([`RtpJitterBuffer`](app/src/main/java/com/pp/jiocall/sip/JitterBuffer.kt)).
-  - Low-latency `AudioTrack` / `AudioRecord` streaming with direct codec-rate fallback when `FLAG_FAST` is unsupported ([`AudioPlaybackEngine`](app/src/main/java/com/pp/jiocall/sip/AudioPlaybackEngine.kt), [`AudioCaptureEngine`](app/src/main/java/com/pp/jiocall/sip/AudioCaptureEngine.kt)).
-  - Hardware `AcousticEchoCanceler` & `NoiseSuppressor` ([`AudioEffectsController`](app/src/main/java/com/pp/jiocall/sip/AudioEffectsController.kt)), soft-knee gain limiter ([`AudioGain`](app/src/main/java/com/pp/jiocall/sip/AudioGain.kt)), RFC 2833/4733 DTMF, and local WAV recording ([`CallRecorder`](app/src/main/java/com/pp/jiocall/sip/CallRecorder.kt)).
-  - Real-time ITU-T E-model MOS quality estimation ([`CallQuality`](app/src/main/java/com/pp/jiocall/sip/CallQuality.kt)).
+### Native C/C++ PJSIP (`2.17`) SIP & Media Engine
+- **Prebuilt `libpjsua2.so` (`arm64-v8a`, `armeabi-v7a`, `x86`)**: Uses native PJSIP/PJSUA2 (`2.17`) on Android via JNI ([`PjsipBackend`](app/src/main/java/com/pp/jiocall/sip/PjsipBackend.kt)) for RFC 3261 signaling (`TLS`, `TCP`, `UDP`), MD5 Digest auth, `100rel`/`PRACK`, SIP Outbound (`+sip.instance`), NAT keep-alives, SDP NAT rewriting (`sdpNatRewriteUse = 1`), Hold/Unhold with mid-dialog glare retry, Call Waiting, Call Forwarding (`302`), Do Not Disturb (`486 Busy Here`), and Caller ID hiding (`Privacy: id`).
+- **Tuned Native Audio & Codecs**:
+  - Prioritizes **AMR (`8000 Hz`, OpenCORE AMR-NB)** with `octet-align=1;mode-set=0,1,2,3,4,5,6,7`, alongside **G722**, **PCMA**, and **PCMU** ([`codecSetParam`](app/src/main/java/com/pp/jiocall/sip/PjsipBackend.kt)).
+  - Matches `pjmedia` `clockRate` and `sndClockRate` at `8000 Hz` mono (`noVad = true`, `ecTailLen = 0`, native audio clock, `52000-52200` RTP port range) with Android `MODE_IN_COMMUNICATION` focus/routing coordination ([`CallAudioController`](app/src/main/java/com/pp/jiocall/sip/CallAudioController.kt)).
+  - Supports silent in-call WAV recording via `AudioMediaRecorder`, RFC 2833/4733 DTMF, Speaker/Mute controls, and ITU-T E-model MOS quality telemetry ([`CallQuality`](app/src/main/java/com/pp/jiocall/sip/CallQuality.kt)).
+- **Pure-Kotlin SIP/RTP Fallback Retained**: The original Kotlin signaling/RTP/AMR files ([`SipAccount`](app/src/main/java/com/pp/jiocall/sip/SipAccount.kt), [`RtpAudio`](app/src/main/java/com/pp/jiocall/sip/RtpAudio.kt), [`AmrCodec`](app/src/main/java/com/pp/jiocall/sip/AmrCodec.kt), [`JitterBuffer`](app/src/main/java/com/pp/jiocall/sip/JitterBuffer.kt), etc.) remain intact on disk and automatically run in non-native environments such as JVM unit tests.
 
 ### Dialer UX & Diagnostics
 - **Material 3 Light & Dark Modes**: Clean 3-tab pager (`Dial`, `Recents`, `Contacts`) with fast Compose rendering.
@@ -98,8 +95,8 @@ flowchart LR
     B -->|2. Line info & voice status| A
     A -->|3. Request credentials :8443 HTTPS| B
     B -->|Temporary eth / Permanent wifi + OTP| A
-    A -->|4. SIP REGISTER +sip.instance :5068 TLS| B
-    A <-->|5. RTP Audio AMR-WB / AMR-NB / G.711| B
+    A -->|4. PJSIP REGISTER +sip.instance :5068 TLS| B
+    A <-->|5. Native PJMEDIA RTP AMR / G.711| B
 ```
 
 ---
@@ -107,22 +104,18 @@ flowchart LR
 ## Architecture
 
 ```text
-app/src/main/java/com/pp/jiocall/
-├── App.kt                        # Engine lifecycle, foreground watcher, credential refresh
-├── MainActivity.kt               # Edge-to-edge Compose host, tel:/sip: intents, 3-tab UI
-├── jio/                          # JioFiber / JioAirFiber ONT discovery & provisioning
-│   ├── JioRouter.kt              # Host hash, MAC, +sip.instance UUID, XML/JSON parsing
-│   ├── JioClient.kt              # Discovery candidates, temporary/permanent credentials & OTP
-│   └── RouterHttp.kt             # Custom HTTP/1.1 & local HTTPS client for ONT endpoints
-├── sip/                          # SIP signaling, SDP, codecs, RTP audio & foreground service
-│   ├── SipEngine.kt / SipAccount.kt / SipTransport.kt / SipMessage.kt / Sdp.kt / Digest.kt
-│   ├── MediaNegotiation.kt / DialPlan.kt / CallQuality.kt / SipLogBuffer.kt
-│   ├── RtpAudio.kt / AmrCodec.kt / AmrFraming.kt / JitterBuffer.kt
-│   ├── AudioPlaybackEngine.kt / AudioCaptureEngine.kt / AudioEffectsController.kt / AudioGain.kt
-│   ├── CallAudioController.kt / CallRecorder.kt / ToneGenerator.kt
-│   └── CallService.kt / CallActionReceiver.kt / BootReceiver.kt
-├── data/                         # Persistence, SmartDial index, contact & phone helpers
-└── ui/                           # Dialer, Recents, Contacts, CallScreen, Connect, Settings, Diagnostics
+app/src/main/
+├── jniLibs/                      # Prebuilt PJSIP 2.17 binaries (arm64-v8a, armeabi-v7a, x86)
+│   └── */{libpjsua2.so, libc++_shared.so}
+└── java/
+    ├── org/pjsip/pjsua2/         # SWIG Java JNI bindings for PJSUA2
+    └── com/pp/jiocall/
+        ├── App.kt                # Engine lifecycle, foreground watcher, credential refresh
+        ├── MainActivity.kt       # Edge-to-edge Compose host, tel:/sip: intents, 3-tab UI
+        ├── jio/                  # JioFiber / JioAirFiber ONT discovery & provisioning
+        ├── sip/                  # PjsipBackend, SipEngine, SipAccount, CallAudioController, CallService
+        ├── data/                 # Persistence, SmartDial index, contact & phone helpers
+        └── ui/                   # Dialer, Recents, Contacts, CallScreen, Connect, Settings, Diagnostics
 ```
 
 ---
@@ -135,7 +128,7 @@ app/src/main/java/com/pp/jiocall/
 | **Language** | Kotlin `2.2.10` • Java `11` bytecode target |
 | **Build System** | Gradle `9.6.0` • Android Gradle Plugin `9.5.2` (R8 optimization enabled) |
 | **UI & Async** | Jetpack Compose BOM `2026.02.01`, Material 3, Coroutines `1.9.0`, `libphonenumber` `9.0.44` |
-| **Native Code** | **None** — compiles cleanly without Android NDK, CMake, C++, or Rust |
+| **Native Engine** | Prebuilt `libpjsua2.so` & `libc++_shared.so` (`PJSIP 2.17` for `arm64-v8a`, `armeabi-v7a`, `x86`) — no local NDK required |
 
 ---
 

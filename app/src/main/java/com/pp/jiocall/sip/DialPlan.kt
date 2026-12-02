@@ -34,9 +34,14 @@ object DialPlan {
         if (cleanPlan.isEmpty()) {
             return formatted
         }
+        val candidate = if (isPstn(trimmed) && !cleanPlan.contains('+') && formatted.startsWith("+")) {
+            formatted.removePrefix("+")
+        } else {
+            formatted
+        }
 
         for (rule in cleanPlan.split('|').filter { it.isNotBlank() }) {
-            val result = applyRule(rule.trim(), formatted)
+            val result = applyRule(rule.trim(), candidate)
             if (result != null) {
                 return result
             }

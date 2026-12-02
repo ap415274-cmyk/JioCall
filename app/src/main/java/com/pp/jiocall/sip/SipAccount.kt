@@ -5,6 +5,7 @@ import android.util.Log
 import com.pp.jiocall.data.Account
 import com.pp.jiocall.data.AppSettings
 import com.pp.jiocall.data.Transport
+import com.pp.jiocall.data.splitHostPort
 import com.pp.jiocall.jio.JioClient
 import com.pp.jiocall.jio.JioRouter
 import kotlinx.coroutines.CoroutineScope
@@ -62,14 +63,21 @@ class SipCall internal constructor(
     @Volatile
     internal var gotSipResponse: Boolean = false
     internal var confirmed: Boolean = false
-    /** CSeq of the most recent re-INVITE sent for hold/unhold. */
+    /** CSeq and branch of the most recent re-INVITE sent for hold/unhold. */
     internal var holdCseq: Long = 0L
+    internal var holdBranch: String = ""
+    internal var holdTargetState: Boolean = false
+    internal var localUri: String = ""
+    internal var activeCodec: Codec? = null
+    internal var reInvitePendingOffer: Boolean = false
     @Volatile
     internal var answering: Boolean = false
     @Volatile
     internal var hasEarlyMedia: Boolean = false
     @Volatile
     internal var supportsRfc2833: Boolean = true
+    internal var qualityProvider: (() -> CallQuality?)? = null
+    internal var onNativeMediaPause: (() -> Unit)? = null
 
     val answered: Boolean get() = state == CallState.ACTIVE || state == CallState.HELD
 }
@@ -100,7 +108,17 @@ class SipAccount(
         val localTag: String,
         val atMs: Long,
     )
+    private data class CancelledInvite(
+        val callId: String,
+        val remoteUri: String,
+        val remoteTarget: String,
+        val localTag: String,
+        val localUri: String,
+        val inviteCseq: Long,
+        val atMs: Long,
+    )
     private val terminatedInvites = ConcurrentHashMap<String, TerminatedInvite>()
+    private val cancelledInvites = ConcurrentHashMap<String, CancelledInvite>()
     @Volatile
     private var transport: SipTransport? = null
 
@@ -143,7 +161,29 @@ class SipAccount(
 
     val registrationState: RegState get() = registration
 
+    private val pjsip: PjsipAccountSession? = if (PjsipRuntime.isAvailable()) {
+        PjsipAccountSession(
+            context = context,
+            initial = initial,
+            settings = settings,
+            applyDialPlan = ::applyDialPlan,
+            onRegistration = { state, reason, code ->
+                registration = state
+                onRegistration(this, state, reason, code)
+            },
+            onIncoming = { call -> onIncoming(this, call) },
+            onCallUpdate = { call -> onCallUpdate(this, call) },
+            onCredentialRefreshRequested = onCredentialRefreshRequested,
+        )
+    } else {
+        null
+    }
+
     fun start() {
+        pjsip?.let {
+            it.start()
+            return
+        }
         if (!account.isUsable()) {
             publish(RegState.FAILED, "Enter a username and a server")
             return
@@ -209,6 +249,10 @@ class SipAccount(
      * (e.g. shortly after device reboot when Wi-Fi associates to JioFiber).
      */
     fun onNetworkChanged() {
+        pjsip?.let {
+            it.onNetworkChanged()
+            return
+        }
         ensureHealthyRegistration(forceProbe = true, allowOnActiveCall = true)
     }
 
@@ -217,6 +261,10 @@ class SipAccount(
      * or foreground resume so long-lived idle sessions do not leave stale registrations behind.
      */
     fun ensureHealthyRegistration(forceProbe: Boolean = false, allowOnActiveCall: Boolean = false) {
+        pjsip?.let {
+            it.ensureHealthyRegistration(forceProbe, allowOnActiveCall)
+            return
+        }
         if (!account.enabled || !account.isUsable()) return
         if (!allowOnActiveCall && calls.values.any { it.answered || it.state == CallState.DIALING || it.state == CallState.RINGING }) {
             transport?.keepAlive()
@@ -294,6 +342,10 @@ class SipAccount(
         allowOnActiveCall: Boolean = false,
         timeoutMs: Long = 16_000L,
     ) {
+        pjsip?.let {
+            it.ensureHealthyRegistrationAndWait(forceProbe = forceProbe, allowOnActiveCall = allowOnActiveCall, timeoutMs = timeoutMs)
+            return
+        }
         ensureHealthyRegistration(forceProbe = forceProbe, allowOnActiveCall = allowOnActiveCall)
         if (!account.enabled || !account.isUsable()) return
         val needsRegistrar = account.server.trim().isNotEmpty()
@@ -343,6 +395,10 @@ class SipAccount(
     }
 
     fun stop(unregister: Boolean = true) {
+        pjsip?.let {
+            it.stop(unregister)
+            return
+        }
         val connection = synchronized(stateLock) {
             regJob?.cancel()
             regJob = null
@@ -376,6 +432,10 @@ class SipAccount(
     fun updateAccount(updated: Account) {
         val old = account
         account = updated
+        pjsip?.let {
+            it.updateAccount(updated)
+            return
+        }
         if (!updated.enabled) {
             stop()
             return
@@ -433,6 +493,7 @@ class SipAccount(
     // ------------------------------------------------------------------ calls
 
     fun dial(rawNumber: String): SipCall? {
+        pjsip?.let { return it.dial(rawNumber) }
         val number = applyDialPlan(rawNumber.trim())
         if (number.isEmpty()) return null
         val target = dialTarget(number)
@@ -497,9 +558,16 @@ class SipAccount(
     }
 
     /** True while the call is still tracked here (dialing, ringing, talking). */
-    fun isLive(callId: String): Boolean = calls.containsKey(callId)
+    fun isLive(callId: String): Boolean {
+        pjsip?.let { return it.isLive(callId) }
+        return calls.containsKey(callId)
+    }
 
     fun answer(call: SipCall) {
+        pjsip?.let {
+            it.answer(call)
+            return
+        }
         val invite = call.pendingInvite ?: run {
             Log.w("JioCall", "answer: no pending INVITE for ${call.remoteNumber} (state=${call.state}, answered=${call.answered})")
             return
@@ -546,8 +614,7 @@ class SipAccount(
             notify(call)
             return
         }
-        val amrOctetAligned = Sdp.negotiateAmrAlignment(sdpOffer, preferred)
-        val plan = planMedia(remote, preferred, amrOctetAligned, signallingHost())
+        val plan = planMedia(remote, preferred, null, signallingHost())
         if (plan == null) {
             Log.w("JioCall", "answering ${call.remoteNumber}: no common codec (offered=${remote.codecs})")
             reply(invite, 488, "Not Acceptable Here", call.localTag)
@@ -583,10 +650,17 @@ class SipAccount(
     }
 
     fun hangup(call: SipCall) {
+        pjsip?.let {
+            it.hangup(call)
+            return
+        }
         if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
         when {
             call.outgoing && (call.state == CallState.DIALING || call.state == CallState.RINGING) -> {
-                if (call.lastInvite != null) sendCancel(call)
+                if (call.lastInvite != null) {
+                    recordCancelledInvite(call)
+                    sendCancel(call)
+                }
                 endCall(call, "Cancelled")
             }
 
@@ -615,6 +689,10 @@ class SipAccount(
     }
 
     fun setMuted(call: SipCall, muted: Boolean) {
+        pjsip?.let {
+            it.setMuted(call, muted)
+            return
+        }
         call.muted = muted
         call.media?.setMuted(muted || call.onHold)
         notify(call)
@@ -625,10 +703,18 @@ class SipAccount(
 
     fun setSpeaker(speaker: Boolean) {
         currentSpeaker = speaker
+        pjsip?.let {
+            it.setSpeaker(speaker)
+            return
+        }
         calls.values.forEach { it.media?.setSpeaker(speaker) }
     }
 
     fun sendDtmf(call: SipCall, digit: Char) {
+        pjsip?.let {
+            it.sendDtmf(call, digit)
+            return
+        }
         if (!call.answered) return
         scope.launch(Dispatchers.IO) {
             // Match RusTone DtmfMethod::Auto: use RFC 4733 RTP telephone-event alone when negotiated,
@@ -651,6 +737,10 @@ class SipAccount(
 
     /** Re-INVITE with `a=sendonly` (or back to `a=sendrecv`). */
     fun setHold(call: SipCall, hold: Boolean) {
+        pjsip?.let {
+            it.setHold(call, hold)
+            return
+        }
         if (!call.answered) return
         synchronized(call) {
             call.onHold = hold
@@ -660,28 +750,38 @@ class SipAccount(
         }
         notify(call)
         scope.launch(Dispatchers.IO) {
-            synchronized(call) {
+            val request = synchronized(call) {
                 val media = call.media ?: return@launch
                 if (call.state == CallState.ENDED || call.state == CallState.FAILED) return@launch
-                val address = advertisedAddress(media)
-                val body = Sdp.offer(address, media.port, CodecSupport.offer(settings().codecs()), System.currentTimeMillis())
+                if (hold) {
+                    media.pauseMedia()
+                }
+                val address = media.preferredLocalAddress() ?: advertisedAddress(media)
+                val offered = call.activeCodec?.let { listOf(it) } ?: CodecSupport.offer(settings().codecs())
+                val body = Sdp.offer(address, media.port, offered, System.currentTimeMillis())
                     .replace("a=sendrecv", if (hold) "a=sendonly" else "a=sendrecv")
                 val target = call.remoteTarget.ifEmpty { call.remoteUri }
                 call.dialogCseq += 1
                 call.holdCseq = call.dialogCseq  // remember which CSeq this re-INVITE used
-                val request = buildDialogRequest("INVITE", target, call, body)
-                transport?.send(request)
+                call.holdBranch = "z9hG4bK${randomTag(12)}"
+                call.holdTargetState = hold
+                buildDialogRequest("INVITE", target, call, body, branchOverride = call.holdBranch)
             }
+            transport?.send(request)
         }
     }
 
-    fun isRecording(callId: String): Boolean = calls[callId]?.media?.isRecording == true
+    fun isRecording(callId: String): Boolean {
+        pjsip?.let { return it.isRecording(callId) }
+        return calls[callId]?.media?.isRecording == true
+    }
 
     /**
      * Starts call recording to a local WAV file.
      * SILENT: ABSOLUTELY ZERO AUDIO / BEEP IS SENT OVER THE WIRE TO THE OTHER PARTY.
      */
     fun startRecording(call: SipCall): File? {
+        pjsip?.let { return it.startRecording(call) }
         val media = call.media ?: return null
         val file = CallRecorder.createRecordingFile(context, call.remoteNumber, call.outgoing)
         media.startRecording(file)
@@ -692,18 +792,21 @@ class SipAccount(
     }
 
     fun stopRecording(call: SipCall): File? {
+        pjsip?.let { return it.stopRecording(call) }
         val media = call.media ?: return null
         val file = media.stopRecording()
         call.recording = false
-        if (file != null && file.exists() && file.length() > 44) {
-            call.recordingPath = file.absolutePath
+        call.recordingPath = if (file != null && file.exists() && file.length() > 44) {
+            file.absolutePath
+        } else {
+            ""
         }
         notify(call)
         return file
     }
 
     fun toggleRecording(call: SipCall): Boolean {
-        return if (call.media?.isRecording == true) {
+        return if (isRecording(call.callId)) {
             stopRecording(call)
             false
         } else {
@@ -1067,7 +1170,10 @@ class SipAccount(
                     if (call.startedAt == 0L) call.startedAt = System.currentTimeMillis()
                     if (message.body.isNotBlank()) {
                         negotiateAndStart(call, message.body)
+                    } else if (call.reInvitePendingOffer && !call.onHold) {
+                        scope.launch(Dispatchers.IO) { call.media?.resumeMedia() }
                     }
+                    call.reInvitePendingOffer = false
                     notify(call)
                 }
 
@@ -1120,12 +1226,24 @@ class SipAccount(
     }
 
     private fun handleCallResponse(message: SipMessage) {
-        val call = calls[message.callId()] ?: return
+        val call = calls[message.callId()] ?: run {
+            if (message.cseqMethod() == "INVITE" && message.statusCode in 200..299) {
+                cancelledInvites.remove(message.callId())?.let { sendCancelledAckAndBye(it, message) }
+            }
+            return
+        }
         when (message.cseqMethod()) {
             "INVITE" -> {
                 if (message.statusCode >= 100) call.gotSipResponse = true
+                val respondingCseq = message.cseq()
+                val isHoldReInvite = respondingCseq == call.holdCseq && call.holdCseq > 0
                 when {
                 message.statusCode == 401 || message.statusCode == 407 -> {
+                    if (isHoldReInvite) {
+                        sendNon2xxAck(call, message, cseqOverride = respondingCseq, branchOverride = call.holdBranch)
+                        revertFailedHold(call)
+                        return
+                    }
                     sendNon2xxAck(call, message)
                     call.inviteAuthAttempts++
                     if (call.inviteAuthAttempts > 2) {
@@ -1180,16 +1298,17 @@ class SipAccount(
                         call.remoteTag = message.toTag()
                     }
                     message.header("Contact")?.let { call.remoteTarget = contactUri(it) }
-                    val respondingCseq = message.cseq()
-                    val isHoldReInvite = respondingCseq == call.holdCseq && call.holdCseq > 0
                     if (isHoldReInvite) {
                         // Re-INVITE for hold/unhold: send ACK using the dialog CSeq,
                         // then update audio if SDP is present.  Do NOT change call state
                         // again — it was already set in setHold().
                         sendAckForReInvite(call, message, respondingCseq)
                         call.holdCseq = 0L
+                        call.holdBranch = ""
                         if (message.body.isNotBlank()) {
                             negotiateAndStart(call, message.body)
+                        } else if (!call.onHold) {
+                            scope.launch(Dispatchers.IO) { call.media?.resumeMedia() }
                         }
                         if (settings().autoRecord && !call.recording) {
                             startRecording(call)
@@ -1213,6 +1332,12 @@ class SipAccount(
                 }
 
                 message.statusCode >= 300 -> {
+                    if (isHoldReInvite) {
+                        sendNon2xxAck(call, message, cseqOverride = respondingCseq, branchOverride = call.holdBranch)
+                        Log.w("JioCall", "Hold re-INVITE failed (${message.statusCode} ${message.reason}); keeping call alive")
+                        revertFailedHold(call)
+                        return
+                    }
                     ToneGenerator.stopRingback()
                     sendNon2xxAck(call, message)
                     if (message.statusCode == 403 &&
@@ -1253,6 +1378,9 @@ class SipAccount(
                 if (!existing.answering) {
                     reply(message, 180, "Ringing", existing.localTag)
                 }
+            } else if (!existing.outgoing && !existing.confirmed && message.cseq() == existing.inviteCseq && existing.answered) {
+                // Retransmitted initial INVITE while our 200 OK awaits ACK (RFC 3261 §17.2.1)
+                retransmitOk(existing)
             } else {
                 onReInvite(message, existing)
             }
@@ -1277,6 +1405,7 @@ class SipAccount(
         // Call Forwarding: redirect with SIP 302 Moved Temporarily
         if (settings().forwarding && settings().forwardingNumber.isNotBlank()) {
             val rawForward = settings().forwardingNumber.trim()
+                .replace(Regex("^(sips?):", RegexOption.IGNORE_CASE), "")
             val forwardTarget = if (rawForward.contains('@')) {
                 "sip:$rawForward${if (rawForward.contains("transport=")) "" else transportSuffix()}"
             } else {
@@ -1301,11 +1430,13 @@ class SipAccount(
         val pai = message.header("P-Asserted-Identity")
         val rpid = message.header("Remote-Party-ID")
         val from = message.headerAny("From", "f").orEmpty()
+        val to = message.headerAny("To", "t").orEmpty()
         val preferred = listOfNotNull(pai, rpid, from.ifEmpty { null }).firstOrNull() ?: from
         val call = SipCall(message.callId(), false, account.id, account.title()).apply {
             remoteTag = message.fromTag()
-            // Preserve RFC 3261 dialog From URI for subsequent in-dialog To headers (BYE/re-INVITE)
+            // Preserve RFC 3261 dialog From/To URIs for subsequent in-dialog requests
             remoteUri = headerUri(from).ifEmpty { headerUri(preferred) }
+            localUri = headerUri(to)
             remoteNumber = numberFrom(preferred).ifEmpty { numberFrom(from) }
             remoteName = displayNameFrom(preferred).ifEmpty { displayNameFrom(from) }
             remoteTarget = message.headerAny("Contact", "m")?.let { contactUri(it) } ?: message.requestUri
@@ -1333,7 +1464,14 @@ class SipAccount(
     private fun onReInvite(message: SipMessage, call: SipCall) {
         val media = call.media ?: RtpAudio(context, transport?.localIp.orEmpty()).also { call.media = it }
         if (message.body.isBlank()) {
-            reply(message, 200, "OK", call.localTag)
+            // RFC 3261 §14.2: offerless re-INVITE requires an SDP offer in 200 OK;
+            // the peer completes the offer/answer exchange in ACK.
+            val address = media.preferredLocalAddress() ?: advertisedAddress(media)
+            val offered = call.activeCodec?.let { listOf(it) } ?: CodecSupport.offer(settings().codecs())
+            val offerBody = Sdp.offer(address, media.port, offered, System.currentTimeMillis())
+                .let { if (call.onHold) it.replace("a=sendrecv", "a=sendonly") else it }
+            call.reInvitePendingOffer = true
+            reply(message, 200, "OK", call.localTag, offerBody, "application/sdp")
             return
         }
         call.latestRemoteSdp = message.body
@@ -1392,7 +1530,13 @@ class SipAccount(
             return
         }
         reply(message, 200, "OK", call.localTag, answer, "application/sdp")
-        if (call.answered) scope.launch(Dispatchers.IO) { startMedia(call, plan) }
+        if (call.answered || (call.outgoing && !plan.remote.inactive)) {
+            if (!call.answered && call.outgoing) {
+                call.hasEarlyMedia = true
+                ToneGenerator.stopRingback()
+            }
+            scope.launch(Dispatchers.IO) { startMedia(call, plan) }
+        }
     }
 
     private fun retransmitOk(call: SipCall) {
@@ -1401,6 +1545,11 @@ class SipAccount(
         val address = media.preferredLocalAddress() ?: advertisedAddress(media)
         val sdpOffer = call.latestRemoteSdp ?: invite.body
         val offered = CodecSupport.offer(settings().codecs())
+        if (sdpOffer.isBlank()) {
+            val body = Sdp.offer(address, media.port, offered, System.currentTimeMillis())
+            reply(invite, 200, "OK", call.localTag, body, "application/sdp")
+            return
+        }
         val plan = planMedia(Sdp.parse(sdpOffer) ?: return, offered, media.amrOctetAligned, signallingHost()) ?: return
         val body = Sdp.createAnswer(sdpOffer, address, media.port, plan, System.currentTimeMillis()) ?: return
         reply(invite, 200, "OK", call.localTag, body, "application/sdp")
@@ -1429,13 +1578,22 @@ class SipAccount(
     private fun startMedia(call: SipCall, plan: MediaPlan) {
         if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
         val media = call.media ?: return
+        call.activeCodec = plan.codec
         call.supportsRfc2833 = plan.remote.dtmfPt != null
+        val peerHeld = plan.remote.sendOnly || plan.remote.inactive
         media.prepareFor(plan.host)
         media.setDtmfParams(if (call.supportsRfc2833) plan.dtmfPt else null, plan.dtmfRate)
+        if (call.onHold || plan.remote.inactive) {
+            media.setMuted(true)
+            media.setRemotePaused(true)
+            media.pauseMedia()
+            Log.i("JioCall", "media paused for ${call.remoteNumber} (onHold=${call.onHold}, remoteInactive=${plan.remote.inactive})")
+            return
+        }
         Log.i(
             "JioCall",
             "media for ${call.remoteNumber}: codec=${plan.codec.mime} pt=${plan.payloadType} " +
-                "octetAligned=${plan.octetAligned} peer=${plan.host}:${plan.port} local=${media.port}",
+                "octetAligned=${plan.octetAligned} peer=${plan.host}:${plan.port} local=${media.port} peerHeld=$peerHeld",
         )
         media.start(
             plan.host,
@@ -1450,8 +1608,9 @@ class SipAccount(
             plan.modeSet,
             plan.explicitOctetAligned,
         )
-        media.setMuted(call.muted || call.onHold)
-        media.setRemotePaused(call.onHold)
+        val pauseTx = call.muted || plan.remote.sendOnly
+        media.setMuted(pauseTx)
+        media.setRemotePaused(false)
     }
 
     private fun advertisedAddress(media: RtpAudio): String {
@@ -1558,12 +1717,14 @@ class SipAccount(
         call: SipCall,
         body: String = "",
         contentType: String = "application/sdp",
+        branchOverride: String? = null,
     ): String {
         val connection = transport ?: return ""
         val local = connectionEndpoint(connection)
+        val viaBranch = branchOverride?.ifEmpty { null } ?: "z9hG4bK${randomTag(12)}"
         val builder = StringBuilder()
         builder.append("$method $target SIP/2.0\r\n")
-        builder.append("Via: SIP/2.0/${viaTransport()} $local;rport;branch=z9hG4bK${randomTag(12)}\r\n")
+        builder.append("Via: SIP/2.0/${viaTransport()} $local;rport;branch=$viaBranch\r\n")
         builder.append("Max-Forwards: 70\r\n")
         routeHeader()?.let { builder.append("Route: $it\r\n") }
         builder.append("From: ${fromHeader(call)}\r\n")
@@ -1634,7 +1795,12 @@ class SipAccount(
         connection.send(request)
     }
 
-    private fun sendNon2xxAck(call: SipCall, response: SipMessage) {
+    private fun sendNon2xxAck(
+        call: SipCall,
+        response: SipMessage,
+        cseqOverride: Long? = null,
+        branchOverride: String? = null,
+    ) {
         val connection = transport ?: return
         val local = connectionEndpoint(connection)
         val target = call.remoteTarget.ifEmpty { call.remoteUri }
@@ -1642,20 +1808,93 @@ class SipAccount(
             val toTag = response.toTag() ?: call.remoteTag
             "<${call.remoteUri}>${if (!toTag.isNullOrEmpty()) ";tag=$toTag" else ""}"
         }
+        val viaBranch = branchOverride?.ifEmpty { null } ?: call.branch
+        val ackCseq = cseqOverride ?: call.inviteCseq
         val request = buildString {
             append("ACK $target SIP/2.0\r\n")
-            append("Via: SIP/2.0/${viaTransport()} $local;rport;branch=${call.branch}\r\n")
+            append("Via: SIP/2.0/${viaTransport()} $local;rport;branch=$viaBranch\r\n")
             append("Max-Forwards: 70\r\n")
             routeHeader()?.let { append("Route: $it\r\n") }
             append("From: ${fromHeader(call)}\r\n")
             append("To: $toHeader\r\n")
             append("Call-ID: ${call.callId}\r\n")
-            append("CSeq: ${call.inviteCseq} ACK\r\n")
+            append("CSeq: $ackCseq ACK\r\n")
             append("User-Agent: RusTone/1.0.0\r\n")
             append("Content-Length: 0\r\n\r\n")
         }
         if (debugLogEnabled) Log.i("JioCall", "sending non-2xx ACK:\n$request")
         connection.send(request)
+    }
+
+    private fun revertFailedHold(call: SipCall) {
+        val revertedHold = !call.holdTargetState
+        synchronized(call) {
+            call.holdCseq = 0L
+            call.holdBranch = ""
+            call.onHold = revertedHold
+            call.state = if (revertedHold) CallState.HELD else CallState.ACTIVE
+            call.media?.setMuted(call.muted || revertedHold)
+            call.media?.setRemotePaused(revertedHold)
+        }
+        if (!revertedHold) {
+            scope.launch(Dispatchers.IO) { call.media?.resumeMedia() }
+        }
+        notify(call)
+    }
+
+    private fun recordCancelledInvite(call: SipCall) {
+        val now = System.currentTimeMillis()
+        cancelledInvites[call.callId] = CancelledInvite(
+            callId = call.callId,
+            remoteUri = call.remoteUri,
+            remoteTarget = call.remoteTarget,
+            localTag = call.localTag,
+            localUri = call.localUri,
+            inviteCseq = call.inviteCseq,
+            atMs = now,
+        )
+        if (cancelledInvites.size > 32) {
+            cancelledInvites.entries.removeIf { now - it.value.atMs > 60_000L }
+        }
+    }
+
+    private fun sendCancelledAckAndBye(cancelled: CancelledInvite, response: SipMessage) {
+        val connection = transport ?: return
+        val local = connectionEndpoint(connection)
+        val target = response.header("Contact")?.let { contactUri(it) }
+            ?: cancelled.remoteTarget.ifEmpty { cancelled.remoteUri }
+        val toHeader = response.header("To") ?: run {
+            val tag = response.toTag()
+            "<${cancelled.remoteUri}>${if (!tag.isNullOrEmpty()) ";tag=$tag" else ""}"
+        }
+        val fromUri = cancelled.localUri.ifBlank { aorUri() }
+        val fromHdr = "<$fromUri>;tag=${cancelled.localTag}"
+        val ack = buildString {
+            append("ACK $target SIP/2.0\r\n")
+            append("Via: SIP/2.0/${viaTransport()} $local;rport;branch=z9hG4bK${randomTag(12)}\r\n")
+            append("Max-Forwards: 70\r\n")
+            routeHeader()?.let { append("Route: $it\r\n") }
+            append("From: $fromHdr\r\n")
+            append("To: $toHeader\r\n")
+            append("Call-ID: ${cancelled.callId}\r\n")
+            append("CSeq: ${cancelled.inviteCseq} ACK\r\n")
+            append("User-Agent: RusTone/1.0.0\r\n")
+            append("Content-Length: 0\r\n\r\n")
+        }
+        val bye = buildString {
+            append("BYE $target SIP/2.0\r\n")
+            append("Via: SIP/2.0/${viaTransport()} $local;rport;branch=z9hG4bK${randomTag(12)}\r\n")
+            append("Max-Forwards: 70\r\n")
+            routeHeader()?.let { append("Route: $it\r\n") }
+            append("From: $fromHdr\r\n")
+            append("To: $toHeader\r\n")
+            append("Call-ID: ${cancelled.callId}\r\n")
+            append("CSeq: ${cancelled.inviteCseq + 1L} BYE\r\n")
+            append("User-Agent: RusTone/1.0.0\r\n")
+            append("Content-Length: 0\r\n\r\n")
+        }
+        connection.send(ack)
+        connection.send(bye)
     }
 
     private fun sendPrack(call: SipCall, response: SipMessage, rseq: String) {
@@ -1725,6 +1964,9 @@ class SipAccount(
     }
 
     private fun fromHeader(call: SipCall): String {
+        if (!call.outgoing && call.localUri.isNotBlank()) {
+            return "<${call.localUri}>;tag=${call.localTag}"
+        }
         val name = account.displayName.trim()
         val uri = aorUri()
         val namePart = if (name.isNotEmpty()) "\"$name\" " else ""
@@ -1805,10 +2047,12 @@ class SipAccount(
      * carry it; without it the call is refused at the transport level.
      */
     private fun routeHeader(): String? {
-        val proxy = account.proxy.trim()
-        if (proxy.isEmpty()) return null
-        val hostPort = if (proxy.contains(':')) proxy else "$proxy:${account.defaultPort()}"
-        return "<sip:$hostPort${transportSuffix()};lr>"
+        val proxy = account.proxies().firstOrNull() ?: return null
+        val clean = proxy.trim().replace(Regex("^(sips?):", RegexOption.IGNORE_CASE), "")
+        val (host, port) = splitHostPort(clean, account.defaultPort())
+        if (host.isBlank()) return null
+        val formattedHost = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
+        return "<sip:$formattedHost:$port${transportSuffix()};lr>"
     }
 
     private fun nextCseq(): Long = cseq.incrementAndGet()
@@ -1842,7 +2086,7 @@ class SipAccount(
         } else {
             prefix + sanitized
         }
-        val rules = account.dialPlan.split('|').map { it.trim() }.filter { it.contains("=>") }
+        val rules = customPlan.split('|').map { it.trim() }.filter { it.contains("=>") }
         for (rule in rules) {
             val (pattern, replacement) = rule.split("=>", limit = 2)
             result = runCatching {

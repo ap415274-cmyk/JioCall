@@ -69,6 +69,8 @@ data class RecentsItemUi(
     val whatsAppEnabled: Boolean,
     val hasRecording: Boolean,
     val searchKeyLower: String,
+    val hasMissed: Boolean = entry.missed,
+    val recordingPath: String? = entry.recordingPath,
 )
 
 /**
@@ -164,8 +166,12 @@ internal object UiIndexBuilder {
             val bucket = entry.dayBucket(nowMs)
             val isFirstInBucket = bucket != lastBucket
             lastBucket = bucket
-            val recPath = entry.recordingPath
-            val hasRec = recPath != null && recPath in availableRecordings
+            val latestRecordingPath = history.firstOrNull { h ->
+                val p = h.recordingPath
+                p != null && p in availableRecordings
+            }?.recordingPath
+            val hasRec = latestRecordingPath != null
+            val hasMissed = history.any { it.missed }
             val numKey = entry.number.trim()
             val matching = matchMemo.getOrPut(numKey) {
                 matchingHistoryFast(calls, callBuckets, numKey)
@@ -191,6 +197,8 @@ internal object UiIndexBuilder {
                 whatsAppEnabled = waOk,
                 hasRecording = hasRec,
                 searchKeyLower = "${displayName.lowercase()}|${entry.number.lowercase()}|${formatted.lowercase()}",
+                hasMissed = hasMissed,
+                recordingPath = latestRecordingPath,
             )
         }
     }

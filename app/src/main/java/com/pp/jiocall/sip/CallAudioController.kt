@@ -33,6 +33,8 @@ internal class CallAudioController(private val context: Context) {
     private var focusRequest: AudioFocusRequest? = null
     private var commDeviceListener: AudioManager.OnCommunicationDeviceChangedListener? = null
     private var previousMode: Int = AudioManager.MODE_NORMAL
+    private var previousVoiceVol: Int = -1
+    private var previousMusicVol: Int = -1
     @Volatile private var speakerPreferred: Boolean = false
     @Volatile private var sessionToken: Long = 0L
 
@@ -47,8 +49,22 @@ internal class CallAudioController(private val context: Context) {
         // 2. Request exclusive VoIP audio focus so no media/other call hijacks mic
         requestAudioFocus(am)
 
-        // 3. Ensure system microphone mute is explicitly cleared
+        // 3. Ensure system microphone mute is explicitly cleared & call streams are audible (matches jf-landline)
         runCatching { am.isMicrophoneMute = false }
+        runCatching {
+            val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val curVoice = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            previousVoiceVol = curVoice
+            if (maxVoice > 0 && curVoice < maxVoice) {
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVoice, 0)
+            }
+            val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            previousMusicVol = curMusic
+            if (maxMusic > 0 && curMusic < (maxMusic * 0.85f).toInt()) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+            }
+        }
 
         // 4. Transition HAL into MODE_IN_COMMUNICATION and wait for confirmation (API 31+)
         previousMode = am.mode
@@ -99,8 +115,21 @@ internal class CallAudioController(private val context: Context) {
         }
 
         runCatching {
-            val targetMode = if (previousMode == AudioManager.MODE_RINGTONE) AudioManager.MODE_NORMAL else previousMode
-            am.mode = if (targetMode == AudioManager.MODE_IN_COMMUNICATION) AudioManager.MODE_NORMAL else targetMode
+            if (am.mode != AudioManager.MODE_RINGTONE) {
+                val targetMode = if (previousMode == AudioManager.MODE_RINGTONE) AudioManager.MODE_NORMAL else previousMode
+                am.mode = if (targetMode == AudioManager.MODE_IN_COMMUNICATION) AudioManager.MODE_NORMAL else targetMode
+            }
+        }
+
+        runCatching {
+            if (previousVoiceVol >= 0) {
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, previousVoiceVol, 0)
+                previousVoiceVol = -1
+            }
+            if (previousMusicVol >= 0) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, previousMusicVol, 0)
+                previousMusicVol = -1
+            }
         }
 
         abandonAudioFocus(am)

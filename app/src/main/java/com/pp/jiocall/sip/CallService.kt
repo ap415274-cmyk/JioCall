@@ -120,8 +120,8 @@ class CallService : Service() {
                         dispatchNotification(MODE_ONGOING, callerName, statusText, call.startedAt, call.muted, isSpeaker)
                     }
                 } else {
-                    val settings = app.store.loadSettings()
-                    val hasEnabled = app.store.loadAccounts().any { it.enabled }
+                    val settings = app.settingsFlow.value
+                    val hasEnabled = app.accountsFlow.value.any { it.enabled }
                     if (!settings.backgroundService || !hasEnabled) {
                         clearForegroundFlags()
                         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -399,13 +399,6 @@ class CallService : Service() {
             return
         }
 
-        lastMode = mode
-        lastTitle = title
-        lastText = text
-        lastStartedAt = startedAt
-        lastIsMuted = isMuted
-        lastIsSpeaker = isSpeaker
-
         val notif = when (mode) {
             MODE_INCOMING -> incomingNotification(title)
             MODE_ONGOING -> ongoingNotification(title, text, startedAt, isMuted, isSpeaker)
@@ -453,10 +446,16 @@ class CallService : Service() {
                     isForeground = true
                     currentType = appliedType
                     currentNotificationId = targetId
-                    setMicrophoneForegroundActive((appliedType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0)
+                    setMicrophoneForegroundActive(
+                        active = (appliedType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0,
+                        settled = mode == MODE_ONGOING,
+                    )
                 } else {
                     manager?.notify(targetId, notif)
-                    setMicrophoneForegroundActive((currentType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0)
+                    setMicrophoneForegroundActive(
+                        active = (currentType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0,
+                        settled = mode == MODE_ONGOING,
+                    )
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 if (!isForeground || currentNotificationId != targetId) {
@@ -466,7 +465,7 @@ class CallService : Service() {
                 } else {
                     manager?.notify(targetId, notif)
                 }
-                setMicrophoneForegroundActive(mode == MODE_ONGOING)
+                setMicrophoneForegroundActive(mode == MODE_ONGOING, settled = mode == MODE_ONGOING)
             } else {
                 if (!isForeground || currentNotificationId != targetId) {
                     startForeground(targetId, notif)
@@ -475,13 +474,19 @@ class CallService : Service() {
                 } else {
                     manager?.notify(targetId, notif)
                 }
-                setMicrophoneForegroundActive(mode == MODE_ONGOING)
+                setMicrophoneForegroundActive(mode == MODE_ONGOING, settled = mode == MODE_ONGOING)
             }
             if (prevId != -1 && prevId != targetId) {
                 manager?.cancel(prevId)
             }
+            lastMode = mode
+            lastTitle = title
+            lastText = text
+            lastStartedAt = startedAt
+            lastIsMuted = isMuted
+            lastIsSpeaker = isSpeaker
         } catch (e: Exception) {
-            setMicrophoneForegroundActive(false)
+            setMicrophoneForegroundActive(false, settled = mode == MODE_ONGOING)
             Log.e("CallService", "Failed to start or update foreground service: ${e.message}", e)
             // Never post an ongoing CallStyle notification without a running FGS, and always clear
             // previous incoming/call notification if degrading back to idle status.
@@ -795,6 +800,8 @@ class CallService : Service() {
         @Volatile
         private var micFgsActive = false
         @Volatile
+        private var micFgsSettled = false
+        @Volatile
         private var activeInstance: CallService? = null
 
         internal fun cancelCallNotification(context: Context) {
@@ -834,10 +841,11 @@ class CallService : Service() {
             }
         }
 
-        private fun setMicrophoneForegroundActive(active: Boolean) {
+        private fun setMicrophoneForegroundActive(active: Boolean, settled: Boolean = active) {
             synchronized(micFgsLock) {
                 micFgsActive = active
-                if (active) micFgsLock.notifyAll()
+                if (settled) micFgsSettled = true
+                if (active || settled) micFgsLock.notifyAll()
             }
         }
 
@@ -854,6 +862,7 @@ class CallService : Service() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!hasMic) return false
             if (micFgsActive) return true
+            synchronized(micFgsLock) { micFgsSettled = false }
             // Actively request ongoing MIC+PHONE_CALL foreground promotion in case AsyncFlow hasn't dispatched yet
             val snap = (context.applicationContext as? App)?.engine?.call?.value
             val speaker = (context.applicationContext as? App)?.engine?.speaker?.value ?: false
@@ -864,7 +873,7 @@ class CallService : Service() {
             }
             val deadline = System.currentTimeMillis() + timeoutMs
             synchronized(micFgsLock) {
-                while (!micFgsActive) {
+                while (!micFgsActive && !micFgsSettled) {
                     val remaining = deadline - System.currentTimeMillis()
                     if (remaining <= 0L) break
                     runCatching { micFgsLock.wait(remaining) }

@@ -616,6 +616,157 @@ class SipLifecycleRecoveryTest {
         }
     }
 
+    @Test
+    fun failedHoldReInviteDoesNotDropActiveCall() {
+        val acksReceived = CopyOnWriteArrayList<SipMessage>()
+        val inviteCount = AtomicInteger(0)
+        val server = FakeTcpSipServer { _, socket, out, msg ->
+            when (msg.method) {
+                "REGISTER" -> sendSipResponse(out, msg, 200, "OK", extraHeaders = mapOf("Expires" to "3600"))
+                "INVITE" -> {
+                    val count = inviteCount.incrementAndGet()
+                    if (count == 1) {
+                        sendSipResponse(
+                            out,
+                            msg,
+                            200,
+                            "OK",
+                            extraHeaders = mapOf(
+                                "Contact" to "<sip:198@127.0.0.1:${socket.localPort};transport=tcp>",
+                                "Content-Type" to "application/sdp",
+                            ),
+                            body = LOOPBACK_PCMU_SDP,
+                        )
+                    } else {
+                        sendSipResponse(out, msg, 491, "Request Pending")
+                    }
+                }
+                "ACK" -> acksReceived.add(msg)
+                "BYE" -> sendSipResponse(out, msg, 200, "OK")
+            }
+        }
+
+        server.use {
+            val ctx = newTestContext()
+            val engine = SipEngine(ctx, Store(ctx))
+            val acct = testAccount(server.port)
+            try {
+                engine.apply(listOf(acct), AppSettings())
+                awaitCondition(5_000L, "REGISTERED") {
+                    engine.statuses.value[acct.id]?.state == RegState.REGISTERED
+                }
+                assertEquals(null, engine.dial(acct.id, "198"))
+                awaitCondition(5_000L, "initial call ACTIVE") {
+                    engine.call.value?.state == CallState.ACTIVE
+                }
+                engine.toggleHold()
+                awaitCondition(5_000L, "hold re-INVITE 491 ACKed and call reverted to ACTIVE") {
+                    acksReceived.any { it.cseq() == 2L } &&
+                        engine.call.value?.state == CallState.ACTIVE &&
+                        engine.call.value?.onHold == false
+                }
+            } finally {
+                engine.stopAll()
+            }
+        }
+    }
+
+    @Test
+    fun offerlessReInviteRepliesWithSdpOfferIn200OkAndConsumesAckAnswer() {
+        val initialInvite = AtomicReference<SipMessage?>(null)
+        val serverOut = AtomicReference<OutputStream?>(null)
+        val serverSocket = AtomicReference<Socket?>(null)
+        val gotAck = AtomicBoolean(false)
+        val gotReInviteOkWithOffer = AtomicBoolean(false)
+
+        val server = FakeTcpSipServer { _, socket, out, msg ->
+            when {
+                msg.isResponse && msg.cseqMethod() == "INVITE" && msg.statusCode == 200 && msg.body.contains("m=audio") -> {
+                    gotReInviteOkWithOffer.set(true)
+                    val inv = initialInvite.get() ?: return@FakeTcpSipServer
+                    val ack = buildString {
+                        append("ACK ${inv.header("Contact")?.substringAfter('<')?.substringBefore('>') ?: "sip:+911234567890@127.0.0.1:${socket.localPort}"} SIP/2.0\r\n")
+                        append("Via: SIP/2.0/TCP 127.0.0.1:${socket.localPort};branch=z9hG4bKackoffer1\r\n")
+                        append("Max-Forwards: 70\r\n")
+                        append("From: ${msg.header("To")}\r\n")
+                        append("To: ${msg.header("From")}\r\n")
+                        append("Call-ID: ${inv.callId()}\r\n")
+                        append("CSeq: ${msg.cseq()} ACK\r\n")
+                        append("Content-Type: application/sdp\r\n")
+                        append("Content-Length: ${LOOPBACK_PCMU_SDP.toByteArray(StandardCharsets.UTF_8).size}\r\n\r\n")
+                        append(LOOPBACK_PCMU_SDP)
+                    }
+                    synchronized(out) {
+                        out.write(ack.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                    }
+                }
+                msg.method == "REGISTER" -> sendSipResponse(out, msg, 200, "OK", extraHeaders = mapOf("Expires" to "3600"))
+                msg.method == "INVITE" -> {
+                    initialInvite.set(msg)
+                    serverOut.set(out)
+                    serverSocket.set(socket)
+                    sendSipResponse(
+                        out,
+                        msg,
+                        200,
+                        "OK",
+                        extraHeaders = mapOf(
+                            "Contact" to "<sip:198@127.0.0.1:${socket.localPort};transport=tcp>",
+                            "Content-Type" to "application/sdp",
+                        ),
+                        body = LOOPBACK_PCMU_SDP,
+                    )
+                }
+                msg.method == "ACK" -> gotAck.set(true)
+                msg.method == "BYE" -> sendSipResponse(out, msg, 200, "OK")
+            }
+        }
+
+        server.use {
+            val ctx = newTestContext()
+            val engine = SipEngine(ctx, Store(ctx))
+            val acct = testAccount(server.port)
+            try {
+                engine.apply(listOf(acct), AppSettings())
+                awaitCondition(5_000L, "REGISTERED") {
+                    engine.statuses.value[acct.id]?.state == RegState.REGISTERED
+                }
+                assertEquals(null, engine.dial(acct.id, "198"))
+                awaitCondition(5_000L, "initial call confirmed") {
+                    gotAck.get() && engine.call.value?.state == CallState.ACTIVE
+                }
+
+                // Server sends an offerless re-INVITE (just like Jio SBC did before Hold->Unhold failed).
+                val inv = initialInvite.get()!!
+                val out = serverOut.get()!!
+                val sock = serverSocket.get()!!
+                val reInvite = buildString {
+                    append("INVITE ${inv.header("Contact")?.substringAfter('<')?.substringBefore('>') ?: "sip:+911234567890@127.0.0.1:${sock.localPort}"} SIP/2.0\r\n")
+                    append("Via: SIP/2.0/TCP 127.0.0.1:${sock.localPort};branch=z9hG4bKreinv1\r\n")
+                    append("Max-Forwards: 70\r\n")
+                    append("From: ${inv.header("To")};tag=srvtag\r\n")
+                    append("To: ${inv.header("From")}\r\n")
+                    append("Call-ID: ${inv.callId()}\r\n")
+                    append("CSeq: 2 INVITE\r\n")
+                    append("Contact: <sip:198@127.0.0.1:${sock.localPort};transport=tcp>\r\n")
+                    append("Content-Length: 0\r\n\r\n")
+                }
+                synchronized(out) {
+                    out.write(reInvite.toByteArray(StandardCharsets.UTF_8))
+                    out.flush()
+                }
+
+                awaitCondition(5_000L, "client replied 200 OK with SDP offer to offerless re-INVITE") {
+                    gotReInviteOkWithOffer.get()
+                }
+                assertEquals(CallState.ACTIVE, engine.call.value?.state)
+            } finally {
+                engine.stopAll()
+            }
+        }
+    }
+
     private fun testAccount(port: Int, password: String = "stale-pass") = Account(
         id = 1L,
         label = "Test Fiber",

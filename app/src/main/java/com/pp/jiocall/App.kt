@@ -89,6 +89,8 @@ class App : Application() {
                 force = force,
             )
         }
+        engine.contactsProvider = { contactsFlow.value }
+        engine.onCallLogged = { refreshCalls() }
         accountsFlow = MutableStateFlow(emptyList())
         settingsFlow = MutableStateFlow(AppSettings())
         callsFlow = MutableStateFlow(emptyList())
@@ -260,7 +262,7 @@ class App : Application() {
                 if (enabled && settings.backgroundService) {
                     val registered = statuses.values.count { it.state == RegState.REGISTERED }
                     val text = if (registered > 0) "Registered — $registered account(s)" else "Connecting…"
-                    if (text != lastStatusText || call?.finished == true) {
+                    if (text != lastStatusText) {
                         lastStatusText = text
                         CallService.update(this@App, getString(R.string.app_name), text)
                     }

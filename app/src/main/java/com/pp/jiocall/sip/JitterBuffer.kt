@@ -16,13 +16,20 @@ import kotlin.math.sin
  */
 internal class RtpJitterBuffer(
     private val minPrefillFrames: Int = 2,
-    private val maxCapacityFrames: Int = 24,
+    private val maxCapacityFrames: Int = 48,
 ) {
     data class Packet(
         val seq: Int,
         val timestamp: Long,
         val codec: Codec,
         val frame: ByteArray,
+    )
+
+    private data class QueuedPacket(
+        val seq: Int,
+        val timestamp: Long,
+        val codec: Codec,
+        val frames: List<ByteArray>,
     )
 
     sealed class PopResult {
@@ -32,9 +39,13 @@ internal class RtpJitterBuffer(
     }
 
     private val lock = Any()
-    private val queue = java.util.TreeMap<Int, Packet>()
+    private val queue = java.util.TreeMap<Int, QueuedPacket>()
+    private val activeSubFrames = ArrayDeque<Packet>()
     private var nextSeq: Int = -1
     private var lastPushTs: Long = -1L
+    private var lastArrivalNs: Long = 0L
+    private var lastTransitDiffNs: Double = Double.NaN
+    private var rfc3550JitterNs: Double = 0.0
     private var targetPrefill = minPrefillFrames
     private var primed = false
     private var consecutiveConceals = 0
@@ -44,11 +55,29 @@ internal class RtpJitterBuffer(
         private set
     var totalLost: Long = 0L
         private set
+    @Volatile var totalConcealed: Long = 0L
+        private set
+    @Volatile var totalLateDropped: Long = 0L
+        private set
+    @Volatile var totalTrimmed: Long = 0L
+        private set
+    @Volatile var maxArrivalGapMs: Long = 0L
+        private set
+    @Volatile var maxQueueFrames: Int = 0
+        private set
+    val jitterMs: Double
+        get() = rfc3550JitterNs / 1_000_000.0
+    val currentPrefill: Int
+        get() = synchronized(lock) { targetPrefill }
 
     fun reset() = synchronized(lock) {
         queue.clear()
+        activeSubFrames.clear()
         nextSeq = -1
         lastPushTs = -1L
+        lastArrivalNs = 0L
+        lastTransitDiffNs = Double.NaN
+        rfc3550JitterNs = 0.0
         targetPrefill = minPrefillFrames
         primed = false
         consecutiveConceals = 0
@@ -60,51 +89,77 @@ internal class RtpJitterBuffer(
      * emulator/CPU stalls recover immediately instead of playing seconds late.
      */
     fun trimBacklog(maxKeepFrames: Int = 2) = synchronized(lock) {
-        if (queue.size <= maxKeepFrames) return
-        while (queue.size > maxKeepFrames) {
+        activeSubFrames.clear()
+        if (queuedFrameCountLocked() <= maxKeepFrames) return
+        while (queuedFrameCountLocked() > maxKeepFrames && queue.size > 1) {
             val oldest = findOldestSeq() ?: break
             queue.remove(oldest)
+            totalTrimmed++
             nextSeq = (oldest + 1) and 0xFFFF
         }
         primed = queue.isNotEmpty()
         consecutiveConceals = 0
     }
 
-    fun push(packet: Packet) = synchronized(lock) {
-        val seq = packet.seq and 0xFFFF
+    fun push(packet: Packet) {
+        pushFrames(packet.seq, packet.timestamp, packet.codec, listOf(packet.frame))
+    }
+
+    /**
+     * Enqueues all speech frames carried in one RTP packet (`frames.size` may be > 1 when
+     * the remote gateway uses `ptime=40`/`60`/`80`) under the single RTP sequence number [seq]
+     * so adjacent RTP packets never collide in the sequence map.
+     */
+    fun pushFrames(seqRaw: Int, timestamp: Long, codec: Codec, frames: List<ByteArray>) = synchronized(lock) {
+        if (frames.isEmpty()) return
+        val seq = seqRaw and 0xFFFF
+        val nowNs = System.nanoTime()
         totalReceived++
+
+        if (lastArrivalNs != 0L && lastPushTs >= 0L) {
+            val gapMs = ((nowNs - lastArrivalNs) / 1_000_000L).coerceAtLeast(0L)
+            if (gapMs > maxArrivalGapMs) maxArrivalGapMs = gapMs
+            val rtpDeltaNs = ((timestamp - lastPushTs) * 1_000_000_000.0) / codec.clockRate
+            if (rtpDeltaNs in 0.0..500_000_000.0) {
+                val d = abs((nowNs - lastArrivalNs).toDouble() - rtpDeltaNs)
+                rfc3550JitterNs += (d - rfc3550JitterNs) / 16.0
+            }
+        }
+        lastArrivalNs = nowNs
 
         // Detect DTX silence resumption or SSRC/talkspurt discontinuity
         val seqDiff = if (nextSeq >= 0) signedSeqDiff(seq, nextSeq) else 0
-        val tsDiff = if (lastPushTs >= 0L) packet.timestamp - lastPushTs else 0L
-        val expectedSamplesPerFrame = packet.codec.clockRate / 50L
-        if (nextSeq >= 0 && (seqDiff > 16 || tsDiff > expectedSamplesPerFrame * 8L || tsDiff < -expectedSamplesPerFrame * 8L)) {
-            if (queue.isEmpty()) {
+        val tsDiff = if (lastPushTs >= 0L) timestamp - lastPushTs else 0L
+        val expectedSamplesPerFrame = codec.clockRate / 50L
+        if (nextSeq >= 0 && (seqDiff > 16 || tsDiff > expectedSamplesPerFrame * 12L || tsDiff < -expectedSamplesPerFrame * 12L)) {
+            if (queue.isEmpty() && activeSubFrames.isEmpty()) {
                 nextSeq = seq
                 primed = true
             }
         }
-        lastPushTs = packet.timestamp
+        lastPushTs = timestamp
 
         if (nextSeq == -1) {
             nextSeq = seq
             primed = false
         } else {
             val rel = signedSeqDiff(seq, nextSeq)
-            if (rel < 0 && queue.isNotEmpty()) {
-                if (!primed && rel > -500) {
+            if (rel < 0) {
+                if (!primed && queue.isNotEmpty() && rel > -500) {
                     // Out-of-order initial burst while prefilling: rewind cursor to earliest packet
                     nextSeq = seq
                 } else {
-                    // Late packet arriving behind active playout cursor
+                    // Late packet behind active playout cursor: always discard even if queue is empty
+                    totalLateDropped++
                     return
                 }
             }
         }
 
-        // Convert keys cleanly around 16-bit sequence wrap using relative offset when sorting
-        queue[seq] = packet.copy(seq = seq)
-        while (queue.size > maxCapacityFrames) {
+        queue[seq] = QueuedPacket(seq = seq, timestamp = timestamp, codec = codec, frames = frames)
+        val depth = queuedFrameCountLocked()
+        if (depth > maxQueueFrames) maxQueueFrames = depth
+        while (queuedFrameCountLocked() > maxCapacityFrames && queue.size > 1) {
             val oldest = findOldestSeq() ?: break
             queue.remove(oldest)
             if (signedSeqDiff(oldest, nextSeq) >= 0) {
@@ -115,21 +170,31 @@ internal class RtpJitterBuffer(
     }
 
     fun popNext(): PopResult = synchronized(lock) {
+        if (activeSubFrames.isNotEmpty()) {
+            consecutiveConceals = 0
+            consecutiveGood++
+            return PopResult.Frame(activeSubFrames.removeFirst())
+        }
         if (nextSeq < 0) return PopResult.Wait
 
         if (!primed) {
-            if (queue.size < targetPrefill) {
+            if (queuedFrameCountLocked() < targetPrefill) {
                 return PopResult.Wait
             }
             primed = true
             findOldestSeq()?.let { oldest -> nextSeq = oldest }
         }
 
-        // Drain surplus backlog cleanly if latency grew too large (keep playout tight)
-        while (queue.size > (targetPrefill + 4).coerceAtMost(maxCapacityFrames)) {
-            val oldest = findOldestSeq() ?: break
-            queue.remove(oldest)
-            nextSeq = (oldest + 1) and 0xFFFF
+        // Drain surplus backlog only when latency genuinely exceeds >560ms (protect 240-250ms carrier bursts)
+        val highWater = maxOf(targetPrefill + 18, 28).coerceAtMost((maxCapacityFrames - 2).coerceAtLeast(minPrefillFrames + 2))
+        val drainTarget = minOf(maxOf(targetPrefill + 12, 16), highWater)
+        if (queuedFrameCountLocked() > highWater) {
+            while (queuedFrameCountLocked() > drainTarget && queue.size > 1) {
+                val oldest = findOldestSeq() ?: break
+                queue.remove(oldest)
+                totalTrimmed++
+                nextSeq = (oldest + 1) and 0xFFFF
+            }
         }
 
         val match = queue.remove(nextSeq)
@@ -137,16 +202,30 @@ internal class RtpJitterBuffer(
             nextSeq = (nextSeq + 1) and 0xFFFF
             consecutiveConceals = 0
             consecutiveGood++
-            if (consecutiveGood >= 150 && targetPrefill > minPrefillFrames) {
+            if (consecutiveGood >= 120 && targetPrefill > minPrefillFrames) {
                 targetPrefill--
                 consecutiveGood = 0
             }
-            return PopResult.Frame(match)
+            val stepSamples = match.codec.clockRate / 50L
+            for (idx in 1 until match.frames.size) {
+                activeSubFrames.addLast(
+                    Packet(
+                        seq = match.seq,
+                        timestamp = (match.timestamp + idx.toLong() * stepSamples) and 0xFFFF_FFFFL,
+                        codec = match.codec,
+                        frame = match.frames[idx],
+                    ),
+                )
+            }
+            return PopResult.Frame(
+                Packet(seq = match.seq, timestamp = match.timestamp, codec = match.codec, frame = match.frames[0]),
+            )
         }
 
         // Packet missing at nextSeq
         if (queue.isEmpty()) {
             consecutiveConceals++
+            totalConcealed++
             consecutiveGood = 0
             if (consecutiveConceals >= 3) {
                 primed = false
@@ -158,6 +237,7 @@ internal class RtpJitterBuffer(
 
         // A future packet already arrived, so nextSeq was dropped or skipped
         totalLost++
+        totalConcealed++
         nextSeq = (nextSeq + 1) and 0xFFFF
         consecutiveConceals++
         consecutiveGood = 0
@@ -168,10 +248,29 @@ internal class RtpJitterBuffer(
             if (jump != null) {
                 nextSeq = (nextSeq + 1) and 0xFFFF
                 consecutiveConceals = 0
-                return PopResult.Frame(jump)
+                val stepSamples = jump.codec.clockRate / 50L
+                for (idx in 1 until jump.frames.size) {
+                    activeSubFrames.addLast(
+                        Packet(
+                            seq = jump.seq,
+                            timestamp = (jump.timestamp + idx.toLong() * stepSamples) and 0xFFFF_FFFFL,
+                            codec = jump.codec,
+                            frame = jump.frames[idx],
+                        ),
+                    )
+                }
+                return PopResult.Frame(
+                    Packet(seq = jump.seq, timestamp = jump.timestamp, codec = jump.codec, frame = jump.frames[0]),
+                )
             }
         }
-        return PopResult.Conceal
+        return PopResult.Conceal.also { /* already counted above */ }
+    }
+
+    private fun queuedFrameCountLocked(): Int {
+        var total = activeSubFrames.size
+        for (pkt in queue.values) total += pkt.frames.size
+        return total
     }
 
     private fun findOldestSeq(): Int? {

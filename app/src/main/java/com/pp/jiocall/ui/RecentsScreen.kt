@@ -117,7 +117,7 @@ fun RecentsScreen(
     }
     val sourceItems = precomputedItems ?: fallbackItems
 
-    val missedCount = remember(sourceItems) { sourceItems.count { it.entry.missed } }
+    val missedCount = remember(sourceItems) { sourceItems.count { it.hasMissed } }
     val recordedCount = remember(sourceItems) { sourceItems.count { it.hasRecording } }
 
     var displayedItems by remember(sourceItems) { mutableStateOf(sourceItems) }
@@ -126,7 +126,7 @@ fun RecentsScreen(
             val q = searchQuery.trim().lowercase()
             val byFilter = when (activeFilter) {
                 RecentsFilter.ALL -> sourceItems
-                RecentsFilter.MISSED -> sourceItems.filter { it.entry.missed }
+                RecentsFilter.MISSED -> sourceItems.filter { it.hasMissed }
                 RecentsFilter.RECORDED -> sourceItems.filter { it.hasRecording }
             }
             if (q.isEmpty()) byFilter else byFilter.filter { it.searchKeyLower.contains(q) }
@@ -367,7 +367,7 @@ fun RecentsScreen(
                                             }
                                         }
 
-                                        val recPath = entry.recordingPath
+                                        val recPath = item.recordingPath ?: entry.recordingPath
                                         if (recPath != null && item.hasRecording) {
                                             val isPlaying = playback.playingPath == recPath
                                             IconButton(

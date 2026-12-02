@@ -227,13 +227,15 @@ class IncomingMediaSandboxTest {
         assertEquals(Codec.AMR_WB, plan.codec)
         assertEquals(110, plan.payloadType)
         assertTrue(plan.octetAligned)
-        assertEquals(107, plan.dtmfPt)
-        assertTrue(sdp.contains("m=audio 40000 RTP/AVP 110 107"))
+        assertEquals(111, plan.dtmfPt)
+        assertEquals(16000, plan.dtmfRate)
+        assertTrue(sdp.contains("m=audio 40000 RTP/AVP 110 111"))
         assertTrue(sdp.contains("a=rtpmap:110 AMR-WB/16000"))
         assertTrue(sdp.contains("a=fmtp:110 octet-align=1"))
         assertFalse("a second audio format is what the gateway mis-picks", sdp.contains("m=audio 40000 RTP/AVP 96"))
         assertFalse("the narrowband format must not be offered", sdp.contains("a=rtpmap:96"))
-        assertTrue(sdp.contains("a=fmtp:107 0-15"))
+        assertTrue(sdp.contains("a=rtpmap:111 telephone-event/16000"))
+        assertTrue(sdp.contains("a=fmtp:111 0-15"))
     }
 
     private val jioDualOffer = """
@@ -296,5 +298,34 @@ class IncomingMediaSandboxTest {
                 fmtp?.contains("octet-align=1") == true,
             )
         }
+    }
+
+    @Test
+    fun sessionLevelDirectionAndMultipleAudioSectionsParseCleanly() {
+        val offer = """
+            v=0
+            o=- 1 1 IN IP4 192.168.29.1
+            s=-
+            c=IN IP4 192.168.29.1
+            t=0 0
+            a=sendonly
+            m=audio 49030 RTP/AVP 8 101
+            a=rtpmap:8 PCMA/8000
+            a=rtpmap:101 telephone-event/8000
+            m=audio 49040 RTP/AVP 0
+            a=rtpmap:0 PCMU/8000
+        """.trimIndent()
+        val remote = Sdp.parse(offer)!!
+        assertEquals(49030, remote.port)
+        assertTrue(remote.sendOnly)
+        assertEquals(listOf(8, 101), remote.payloads)
+    }
+
+    @Test
+    fun narrowbandCodecSelects8kHzTelephoneEventInDualRateOffer() {
+        val (plan, _) = answerTo(jioDualOffer, codecs = listOf(Codec.AMR_NB))!!
+        assertEquals(Codec.AMR_NB, plan.codec)
+        assertEquals(107, plan.dtmfPt)
+        assertEquals(8000, plan.dtmfRate)
     }
 }

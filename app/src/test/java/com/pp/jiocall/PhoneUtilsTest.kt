@@ -187,4 +187,10 @@ class PhoneUtilsTest {
         assertEquals("198", PhoneUtils.normalizeForDialing("1 98"))
         assertEquals("198", DialPlan.formatNumber("1\u00A098", "", ""))
     }
+
+    @Test
+    fun testDialPlanWildcardHandlesInternationalPlusNumber() {
+        assertEquals("14155551234", DialPlan.formatNumber("+1 (415) 555-1234", "", "x."))
+        assertEquals("0014155551234", DialPlan.formatNumber("+14155551234", "", "<+:00>x."))
+    }
 }

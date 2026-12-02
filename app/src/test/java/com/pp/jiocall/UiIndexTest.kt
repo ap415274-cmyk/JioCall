@@ -73,4 +73,19 @@ class UiIndexTest {
         assertFalse(shortCode.whatsAppEnabled)
         assertEquals("S:198", PhoneUtils.lookupBucket("1 98"))
     }
+
+    @Test
+    fun buildRecentsPropagatesMissedAndRecordedFlagsAcrossGroupedEntries() {
+        val now = 1_700_000_000_000L
+        val recFile = "/data/user/0/com.pp.jiocall/files/recordings/test.wav"
+        val calls = listOf(
+            CallLogEntry(id = "1", number = "+14155551234", startedAt = now - 5_000L, durationSeconds = 12, outgoing = true, missed = false, recordingPath = null),
+            CallLogEntry(id = "2", number = "+14155551234", startedAt = now - 60_000L, durationSeconds = 0, outgoing = false, missed = true, recordingPath = recFile),
+        )
+        val items = UiIndexBuilder.buildRecents(calls, ContactLookupIndex(emptyList()), setOf(recFile), now)
+        assertEquals(1, items.size)
+        assertTrue(items[0].hasMissed)
+        assertTrue(items[0].hasRecording)
+        assertEquals(recFile, items[0].recordingPath)
+    }
 }

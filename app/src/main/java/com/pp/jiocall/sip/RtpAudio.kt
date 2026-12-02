@@ -43,10 +43,13 @@ class RtpAudio(
     private val muted = AtomicBoolean(false)
     private val remotePaused = AtomicBoolean(false)
     private val speaker = AtomicBoolean(false)
+    private val stateLock = Any()
+    @Volatile private var permanentlyStopped = false
+    @Volatile private var mediaPaused = false
     private val txLock = Any()
 
-    private var remoteAddr: InetAddress? = null
-    private var remotePort: Int = 0
+    @Volatile private var remoteAddr: InetAddress? = null
+    @Volatile private var remotePort: Int = 0
     private var lastRxSsrc: Long = -1L
     private var txCodec: Codec = Codec.AMR_WB
     private var txPayloadType: Int = 96
@@ -64,7 +67,22 @@ class RtpAudio(
         val modeSet: Set<Int>?,
     )
 
+    private data class StartConfig(
+        val remoteHost: String,
+        val remotePort: Int,
+        val codec: Codec,
+        val payloadType: Int,
+        val octetAligned: Boolean,
+        val speakerphone: Boolean,
+        val echoCancellation: Boolean,
+        val rxCodecs: Map<Int, Codec>,
+        val rxOctetAligned: Map<Int, Boolean>,
+        val modeSet: Set<Int>?,
+        val explicitOctetAligned: Boolean,
+    )
+
     private var activeSignature: SessionSignature? = null
+    private var lastStartConfig: StartConfig? = null
     private var dtmfPt: Int? = 101
     private var dtmfRate: Int = 8_000
 
@@ -154,12 +172,27 @@ class RtpAudio(
         rxOctetAligned: Map<Int, Boolean> = mapOf(payloadType to octetAligned),
         modeSet: Set<Int>? = null,
         explicitOctetAligned: Boolean = false,
-    ) {
+    ): Unit = synchronized(stateLock) {
+        if (permanentlyStopped) return@synchronized
         val resolved = runCatching { InetAddress.getByName(remoteHost) }.getOrNull()
         if (resolved == null || remotePort <= 0) {
             Log.e(TAG, "Invalid remote media target $remoteHost:$remotePort")
-            return
+            return@synchronized
         }
+
+        lastStartConfig = StartConfig(
+            remoteHost = remoteHost,
+            remotePort = remotePort,
+            codec = codec,
+            payloadType = payloadType,
+            octetAligned = octetAligned,
+            speakerphone = speakerphone,
+            echoCancellation = echoCancellation,
+            rxCodecs = rxCodecs,
+            rxOctetAligned = rxOctetAligned,
+            modeSet = modeSet,
+            explicitOctetAligned = explicitOctetAligned,
+        )
 
         // Guarantee outgoing ringback AudioTrack is stopped before live audio starts
         ToneGenerator.stopRingback()
@@ -171,7 +204,7 @@ class RtpAudio(
             setSpeaker(speakerphone)
             if (newSig == activeSignature && socket != null) {
                 Log.d(TAG, "RTP session unchanged on re-negotiation ($remoteHost:$remotePort pt=$payloadType); keeping active audio streams")
-                return
+                return@synchronized
             }
             Log.i(TAG, "Reconfiguring active RTP session without closing socket ($activeSignature -> $newSig)")
             stopStreamsOnly()
@@ -180,7 +213,10 @@ class RtpAudio(
         if (socket == null || socket?.isClosed == true) {
             socket = createSocket(preferIpv6 = isIpv6(remoteHost))
             boundIpv6 = isIpv6(remoteHost)
+        } else if (mediaPaused) {
+            socket?.let(::drainStalePackets)
         }
+        mediaPaused = false
 
         activeSignature = newSig
         running.set(true)
@@ -204,11 +240,15 @@ class RtpAudio(
         // and playback AudioTrack initializes, avoiding serialized startup stalls.
         val encoderInitThread = if (codec.isAmr) {
             Thread({
-                val created = runCatching { AmrEncoder(codec, modeSet) }
-                    .onFailure { Log.e(TAG, "Failed creating TX ${codec.mime} encoder: ${it.message}") }
-                    .getOrNull()
+                val created = if (permanentlyStopped || !running.get()) {
+                    null
+                } else {
+                    runCatching { AmrEncoder(codec, modeSet) }
+                        .onFailure { Log.e(TAG, "Failed creating TX ${codec.mime} encoder: ${it.message}") }
+                        .getOrNull()
+                }
                 synchronized(txLock) {
-                    if (running.get()) {
+                    if (!permanentlyStopped && running.get()) {
                         txEncoder = created
                     } else {
                         runCatching { created?.release() }
@@ -233,7 +273,7 @@ class RtpAudio(
         val playback = AudioPlaybackEngine(
             primaryCodec = codec,
             jitterBuffer = jitterBuffer,
-            isRunning = { running.get() },
+            isRunning = { running.get() && !permanentlyStopped },
             isSpeakerOn = { speaker.get() },
             onDecodedPcm = { pcm, rate -> callRecorder?.writeRx(pcm, rate) },
         ).also { playbackEngine = it }
@@ -248,6 +288,10 @@ class RtpAudio(
         if (encoderInitThread != null) {
             runCatching { encoderInitThread.join(2_000L) }
         }
+        if (permanentlyStopped || !running.get()) {
+            stopStreamsOnly()
+            return@synchronized
+        }
 
         // Start dedicated TX encode/send thread decoupled from AudioRecord HAL read thread
         txFrameQueue.clear()
@@ -261,7 +305,7 @@ class RtpAudio(
             context = context,
             codec = codec,
             echoCancellation = echoCancellation,
-            isRunning = { running.get() },
+            isRunning = { running.get() && !permanentlyStopped },
             isMuted = { muted.get() },
             isRemotePaused = { remotePaused.get() },
             onEncodedFrame = ::enqueueCapturedFrame,
@@ -272,6 +316,46 @@ class RtpAudio(
             TAG,
             "Media started -> $remoteHost:$remotePort localPort=$port codec=${codec.mime} pt=$payloadType oa=$octetAligned explicitOa=$explicitOctetAligned modeSet=${modeSet ?: "any"} speaker=$speakerphone aec=$echoCancellation",
         )
+    }
+
+    fun pauseMedia(): Unit = synchronized(stateLock) {
+        if (permanentlyStopped) return@synchronized
+        if (!running.get() && audioController == null) return@synchronized
+        mediaPaused = true
+        activeSignature = null
+        stopStreamsOnly()
+        audioController?.release()
+        audioController = null
+        Log.i(TAG, "Media paused (socket localPort=$port kept alive)")
+    }
+
+    fun resumeMedia(): Unit = synchronized(stateLock) {
+        if (permanentlyStopped || running.get()) return@synchronized
+        val cfg = lastStartConfig ?: return@synchronized
+        start(
+            remoteHost = cfg.remoteHost,
+            remotePort = cfg.remotePort,
+            codec = cfg.codec,
+            payloadType = cfg.payloadType,
+            octetAligned = cfg.octetAligned,
+            speakerphone = cfg.speakerphone,
+            echoCancellation = cfg.echoCancellation,
+            rxCodecs = cfg.rxCodecs,
+            rxOctetAligned = cfg.rxOctetAligned,
+            modeSet = cfg.modeSet,
+            explicitOctetAligned = cfg.explicitOctetAligned,
+        )
+    }
+
+    private fun drainStalePackets(sock: DatagramSocket) {
+        val prevTimeout = runCatching { sock.soTimeout }.getOrDefault(250)
+        val tmp = ByteArray(1500)
+        val pkt = DatagramPacket(tmp, tmp.size)
+        runCatching {
+            sock.soTimeout = 1
+            repeat(32) { sock.receive(pkt) }
+        }
+        runCatching { sock.soTimeout = prevTimeout }
     }
 
     fun setMuted(muted: Boolean) {
@@ -385,16 +469,27 @@ class RtpAudio(
     }
 
     fun stop() {
-        stopRecording()
-        stopStreamsOnly()
-        activeSignature = null
+        permanentlyStopped = true
+        running.set(false)
+        synchronized(stateLock) {
+            stopRecording()
+            stopStreamsOnly()
+            activeSignature = null
+            lastStartConfig = null
 
-        runCatching { socket?.close() }
-        socket = null
+            runCatching { socket?.close() }
+            socket = null
 
-        audioController?.release()
-        audioController = null
-        Log.i(TAG, "Media stopped cleanly (tx=${packetsTx.get()}, rx=${packetsRx.get()}, lost=${jitterBuffer.totalLost})")
+            audioController?.release()
+            audioController = null
+            Log.i(
+                TAG,
+                "Media stopped cleanly (tx=${packetsTx.get()}, rx=${packetsRx.get()}, lost=${jitterBuffer.totalLost}, " +
+                    "jitterMs=${"%.1f".format(jitterBuffer.jitterMs)}, maxGapMs=${jitterBuffer.maxArrivalGapMs}, " +
+                    "concealed=${jitterBuffer.totalConcealed}, trimmed=${jitterBuffer.totalTrimmed}, " +
+                    "late=${jitterBuffer.totalLateDropped}, maxQ=${jitterBuffer.maxQueueFrames}, prefill=${jitterBuffer.currentPrefill})",
+            )
+        }
     }
 
     private fun enqueueCapturedFrame(pcm: ShortArray, isMutedFrame: Boolean) {
@@ -450,7 +545,9 @@ class RtpAudio(
 
         when (txCodec) {
             Codec.AMR_WB, Codec.AMR_NB -> {
-                val frames = synchronized(txLock) { txEncoder?.encodeFrames(pcm).orEmpty() }
+                val frames = synchronized(txLock) {
+                    runCatching { txEncoder?.encodeFrames(pcm) }.getOrNull().orEmpty()
+                }
                 for (i in frames.indices) {
                     val frame = frames[i]
                     val payload = if (txOctetAligned) {
@@ -508,6 +605,9 @@ class RtpAudio(
                 val version = (buf[0].toInt() and 0xC0) ushr 6
                 if (version != 2) continue
 
+                val rawPt = buf[1].toInt() and 0xFF
+                if (rawPt in 192..223) continue // RFC 5761 RTCP muxed packet; ignore before RTP latching
+
                 // Symmetric RTP latching for carrier/router NAT compatibility
                 if (dp.port > 0 && (dp.address != remoteAddr || dp.port != remotePort)) {
                     remoteAddr = dp.address
@@ -553,8 +653,13 @@ class RtpAudio(
 
                 val codec = rxPayloadMap[pt] ?: txCodec
                 val rxCount = packetsRx.incrementAndGet()
-                if (rxCount == 1L || rxCount % 250L == 0L) {
-                    Log.i(TAG, "RX RTP: $rxCount pkts (pt=$pt codec=${codec.mime} len=$payloadLen lost=${jitterBuffer.totalLost})")
+                if (rxCount == 1L || rxCount % 100L == 0L) {
+                    Log.i(
+                        TAG,
+                        "RX RTP: $rxCount pkts (pt=$pt codec=${codec.mime} len=$payloadLen lost=${jitterBuffer.totalLost} " +
+                            "jitterMs=${"%.1f".format(jitterBuffer.jitterMs)} maxGapMs=${jitterBuffer.maxArrivalGapMs} " +
+                            "qMax=${jitterBuffer.maxQueueFrames} trimmed=${jitterBuffer.totalTrimmed} prefill=${jitterBuffer.currentPrefill})",
+                    )
                 }
 
                 if (codec.isAmr) {
@@ -565,16 +670,7 @@ class RtpAudio(
                         txEncoder?.requestCmr(unpacked.cmr)
                     }
                     val frames = unpacked.frames
-                    for (idx in frames.indices) {
-                        jitterBuffer.push(
-                            RtpJitterBuffer.Packet(
-                                seq = (seq + idx) and 0xFFFF,
-                                timestamp = (ts + idx.toLong() * codec.samplesPerFrame) and 0xFFFF_FFFFL,
-                                codec = codec,
-                                frame = frames[idx],
-                            ),
-                        )
-                    }
+                    jitterBuffer.pushFrames(seq, ts, codec, frames)
                 } else {
                     val raw = buf.copyOfRange(headerLen, endOffset)
                     jitterBuffer.push(RtpJitterBuffer.Packet(seq = seq, timestamp = ts, codec = codec, frame = raw))
@@ -597,6 +693,7 @@ class RtpAudio(
         val payload = when {
             codec.isAmr && octetAligned -> byteArrayOf(0xF0.toByte(), 0x78)
             codec.isAmr -> byteArrayOf(0xF7.toByte(), 0x80.toByte())
+            codec == Codec.PCMU -> ByteArray(160) { 0xFF.toByte() }
             else -> ByteArray(160) { 0xD5.toByte() }
         }
         sendRtpPacket(addr, port, payloadType, txTimestamp, payload, marker = true)

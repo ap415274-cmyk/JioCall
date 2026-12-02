@@ -145,8 +145,8 @@ fun DialerScreen(
     }
     val matches = syncMatches ?: asyncMatches
 
-    val regStatus = remember(accounts, statuses, isDark) {
-        GooglePhoneColors.getRegistrationUiStatus(accounts, statuses, isDark)
+    val regStatus = remember(accounts, statuses, isDark, selectedAccount) {
+        GooglePhoneColors.getRegistrationUiStatus(accounts, statuses, isDark, selectedAccount?.id)
     }
     val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
 

@@ -74,6 +74,7 @@ object DeviceContacts {
                 val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 val photoIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_THUMBNAIL_URI)
                 val lookupIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.LOOKUP_KEY)
+                if (idIdx < 0 || nameIdx < 0 || numIdx < 0) return@use
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIdx)

@@ -103,21 +103,21 @@ data class Account(
 ) {
     /** The account's own number: the username without `sip:` or `@host`. */
     fun number(): String {
-        val user = username.trim().removePrefix("sip:")
+        val user = stripSipScheme(username)
         return user.substringBefore('@')
     }
 
     /** The account's SIP address: `sip:user@host`, the host being the
      *  username's own or else the domain. */
     fun sipUri(): String {
-        val user = username.trim().removePrefix("sip:")
+        val user = stripSipScheme(username)
         val host = domain.trim()
         return if (user.contains('@') || host.isEmpty()) "sip:$user" else "sip:$user@$host"
     }
 
     /** The host part of [sipUri], or the domain/server. */
     fun host(): String {
-        val user = username.trim().removePrefix("sip:")
+        val user = stripSipScheme(username)
         if (user.contains('@')) return user.substringAfter('@').trim()
         return domain.trim().ifEmpty { server.trim() }
     }
@@ -366,9 +366,13 @@ data class CallLogEntry(
     }
 }
 
+private val SIP_SCHEME_REGEX = Regex("^(sips?):", RegexOption.IGNORE_CASE)
+
+private fun stripSipScheme(value: String): String = value.trim().replace(SIP_SCHEME_REGEX, "")
+
 /** Splits `host[:port]`, bracketing IPv6, and returns the default port if absent. */
 fun splitHostPort(value: String, defaultPort: Int): Pair<String, Int> {
-    val text = value.trim().removePrefix("sip:").removePrefix("sips:")
+    val text = stripSipScheme(value)
     if (text.isEmpty()) return "" to defaultPort
     if (text.startsWith("[")) {
         val end = text.indexOf(']')

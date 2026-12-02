@@ -33,9 +33,9 @@ class SipMessage(
     fun headers(name: String): List<String> =
         headers.filter { it.first.equals(name, ignoreCase = true) }.map { it.second }
 
-    fun cseq(): Long = header("CSeq")?.trim()?.split(' ')?.firstOrNull()?.toLongOrNull() ?: 0
+    fun cseq(): Long = header("CSeq")?.trim()?.split(WHITESPACE_REGEX)?.firstOrNull()?.toLongOrNull() ?: 0
 
-    fun cseqMethod(): String = header("CSeq")?.trim()?.split(' ')?.getOrNull(1)?.trim().orEmpty()
+    fun cseqMethod(): String = header("CSeq")?.trim()?.split(WHITESPACE_REGEX)?.getOrNull(1)?.trim().orEmpty()
 
     fun callId(): String = headerAny("Call-ID", "i")?.trim().orEmpty()
 
@@ -43,12 +43,17 @@ class SipMessage(
 
     fun toTag(): String? = extractTag(headerAny("To", "t"))
 
-    fun branch(): String? = headerAny("Via", "v")?.substringAfter("branch=", "")?.substringBefore(';')?.trim()
+    fun branch(): String? = headersAny("Via", "v").firstOrNull()
+        ?.substringAfter("branch=", "")
+        ?.substringBefore(';')
+        ?.substringBefore(',')
+        ?.trim()
         ?.takeIf { it.isNotEmpty() }
 
     override fun toString(): String = "$startLine (${headers.size} headers, ${body.length} bytes)"
 
     companion object {
+        private val WHITESPACE_REGEX = Regex("\\s+")
         /**
          * Extracts the `tag` parameter from a From/To header value.
          * Splits on `;` so that additional parameters after the tag

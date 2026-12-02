@@ -67,11 +67,12 @@ private val LightColors = lightColorScheme(
 @Composable
 fun JioCallTheme(
     darkTheme: Boolean = false,
+    manageSystemBars: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val colorScheme = if (darkTheme) DarkColors else LightColors
     val view = LocalView.current
-    if (!view.isInEditMode) {
+    if (manageSystemBars && !view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
             val controller = WindowCompat.getInsetsController(window, view)

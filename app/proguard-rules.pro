@@ -2,3 +2,5 @@
 # Preserve source file & line numbers so any crash stack traces remain actionable.
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
+-keep class org.pjsip.pjsua2.** { *; }
+-dontwarn org.pjsip.pjsua2.**

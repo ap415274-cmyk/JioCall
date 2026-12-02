@@ -114,7 +114,7 @@ internal class AudioPlaybackEngine(
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBytes <= 0) return null
-        val bufferBytes = maxOf(minBytes, frameSamples * 2 * 3)
+        val bufferBytes = maxOf(minBytes * 2, frameSamples * 2 * 10)
 
         return runCatching {
             val builder = AudioTrack.Builder()
@@ -156,6 +156,12 @@ internal class AudioPlaybackEngine(
         var activeCodec = primaryCodec
         var nextTickNs = System.nanoTime()
         var frameCount = 0L
+        var waitFrames = 0L
+        var concealFrames = 0L
+        var decodeMissFrames = 0L
+        var reanchorCount = 0L
+        var halFlushCount = 0L
+        var maxDecodeMs = 0L
         var lastPeak = 0
 
         var writtenFrames = primedFrames
@@ -176,6 +182,7 @@ internal class AudioPlaybackEngine(
 
             // If HAL audio backed up >240ms (e.g. emulator audio proxy stall), flush stale buffer immediately
             if (track != null && totalHeadFrames > 0L && queuedFrames > outFrameSamples * 12L) {
+                halFlushCount++
                 runCatching {
                     track.pause()
                     track.flush()
@@ -198,20 +205,26 @@ internal class AudioPlaybackEngine(
                         activeCodec = pkt.codec
                         concealer = PcmConcealer(activeCodec.clockRate)
                     }
+                    val t0 = System.nanoTime()
                     val decoded = decodePacket(pkt)
+                    val decMs = (System.nanoTime() - t0) / 1_000_000L
+                    if (decMs > maxDecodeMs) maxDecodeMs = decMs
                     if (decoded != null) {
                         concealer.recordGood(decoded)
                         rawPcm = decoded
                     } else {
+                        decodeMissFrames++
                         rawPcm = concealer.conceal()
                     }
                     srcRate = activeCodec.clockRate
                 }
                 RtpJitterBuffer.PopResult.Conceal -> {
+                    concealFrames++
                     rawPcm = concealer.conceal()
                     srcRate = activeCodec.clockRate
                 }
                 RtpJitterBuffer.PopResult.Wait -> {
+                    waitFrames++
                     rawPcm = null
                 }
             }
@@ -228,7 +241,7 @@ internal class AudioPlaybackEngine(
                     val gain = if (isSpeakerOn()) AudioGain.SPEAKER else AudioGain.EARPIECE
                     AudioGain.apply(outBuf, outLen, gain)
                     lastPeak = maxOf(lastPeak, AudioGain.peakAmplitude(outBuf, outLen))
-                    track.write(outBuf, 0, outLen, AudioTrack.WRITE_NON_BLOCKING)
+                    writeComplete(track, outBuf, outLen)
                 } else {
                     // Only keep a minimal 60ms cushion when waiting for packets; never stuff HAL buffer with silence
                     val shouldPadSilence = (totalHeadFrames == 0L && writtenFrames < outFrameSamples * 2L) ||
@@ -245,8 +258,12 @@ internal class AudioPlaybackEngine(
                 }
                 frameCount++
                 if (frameCount == 1L || frameCount % 250L == 0L) {
-                    Log.i(TAG, "PLAYBACK: $frameCount frames @${outRate}Hz, maxAmp=$lastPeak")
+                    Log.i(
+                        TAG,
+                        "PLAYBACK: $frameCount frames @${outRate}Hz maxAmp=$lastPeak wait=$waitFrames conceal=$concealFrames decMiss=$decodeMissFrames reanchor=$reanchorCount halFlush=$halFlushCount maxDecMs=$maxDecodeMs",
+                    )
                     lastPeak = 0
+                    maxDecodeMs = 0L
                 }
                 if (written < 0) {
                     Log.w(TAG, "AudioTrack.write failed ($written); reopening playback track")
@@ -268,27 +285,45 @@ internal class AudioPlaybackEngine(
             val sleepNs = nextTickNs - now
             if (sleepNs > 500_000L) {
                 LockSupport.parkNanos(sleepNs)
-            } else if (-sleepNs > 80_000_000L) {
-                // Re-anchor drift and shed stale RTP packets after a CPU/emulator stall
+            } else if (-sleepNs > 150_000_000L) {
+                // Re-anchor drift after an extreme CPU/emulator stall without wiping healthy burst headroom
+                reanchorCount++
                 nextTickNs = now
-                jitterBuffer.trimBacklog(maxKeepFrames = 2)
+                jitterBuffer.trimBacklog(maxKeepFrames = 14)
             }
         }
+        Log.i(
+            TAG,
+            "PLAYBACK stopped: frames=$frameCount wait=$waitFrames conceal=$concealFrames decMiss=$decodeMissFrames reanchor=$reanchorCount halFlush=$halFlushCount",
+        )
     }
 
 
-    private fun decodePacket(pkt: RtpJitterBuffer.Packet): ShortArray? {
-        return when (pkt.codec) {
+    private fun writeComplete(track: AudioTrack, data: ShortArray, len: Int): Int {
+        var offset = 0
+        var retries = 0
+        while (offset < len && active.get() && isRunning()) {
+            val n = track.write(data, offset, len - offset, AudioTrack.WRITE_NON_BLOCKING)
+            if (n < 0) return n
+            offset += n
+            if (offset < len) {
+                if (++retries > 3) break
+                Thread.sleep(4L)
+            }
+        }
+        return offset
+    }
+
+    private fun decodePacket(pkt: RtpJitterBuffer.Packet): ShortArray? = runCatching {
+        when (pkt.codec) {
             Codec.AMR_WB, Codec.AMR_NB -> {
-                val dec = runCatching {
-                    decoders.getOrPut(pkt.codec) { AmrDecoder(pkt.codec) }
-                }.getOrNull() ?: return null
+                val dec = decoders.getOrPut(pkt.codec) { AmrDecoder(pkt.codec) }
                 dec.decode(pkt.frame)
             }
             Codec.PCMA -> G711Codec.decodeAlaw(pkt.frame, 0, pkt.frame.size)
             Codec.PCMU -> G711Codec.decodeUlaw(pkt.frame, 0, pkt.frame.size)
         }
-    }
+    }.getOrNull()
 
     private fun releaseTrack() {
         val t = audioTrack

@@ -94,8 +94,15 @@ object GooglePhoneColors {
         accounts: List<Account>,
         statuses: Map<Long, AccountStatus>,
         isDark: Boolean = false,
+        preferredAccountId: Long? = null,
     ): RegistrationUiStatus {
         val enabled = accounts.filter { it.enabled }
+        val scoped = if (preferredAccountId != null) {
+            enabled.filter { it.id == preferredAccountId }.ifEmpty { enabled }
+        } else {
+            enabled
+        }
+        val activeRegistered = scoped.firstOrNull { statuses[it.id]?.state == RegState.REGISTERED }
         return when {
             enabled.isEmpty() -> RegistrationUiStatus(
                 label = "No account",
@@ -103,13 +110,13 @@ object GooglePhoneColors {
                 chipBg = if (isDark) Color(0xFF282A2F) else Color(0xFFF1F3F4),
                 textColor = if (isDark) Color(0xFFC4C7C5) else Color(0xFF5F6368),
             )
-            enabled.any { statuses[it.id]?.state == RegState.REGISTERED } -> RegistrationUiStatus(
-                label = "JioFiber",
+            activeRegistered != null -> RegistrationUiStatus(
+                label = activeRegistered.title(),
                 dotColor = if (isDark) Color(0xFF6DD58C) else Color(0xFF1E8E3E),
                 chipBg = if (isDark) Color(0xFF143823) else Color(0xFFE6F4EA),
                 textColor = if (isDark) Color(0xFFA8F5C4) else Color(0xFF137333),
             )
-            enabled.any { statuses[it.id]?.state == RegState.REGISTERING } -> RegistrationUiStatus(
+            scoped.any { statuses[it.id]?.state == RegState.REGISTERING } -> RegistrationUiStatus(
                 label = "Connecting…",
                 dotColor = if (isDark) Color(0xFFFFD566) else Color(0xFFF9AB00),
                 chipBg = if (isDark) Color(0xFF3E2E04) else Color(0xFFFEF7E0),

@@ -61,9 +61,9 @@ class CallRecorder(
                         }
                     }
 
-                    while (rxQueue.isNotEmpty() && txQueue.isNotEmpty()) {
-                        val rx = rxQueue.removeFirst()
-                        val tx = txQueue.removeFirst()
+                    while ((rxQueue.isNotEmpty() && txQueue.isNotEmpty()) || rxQueue.size >= 4 || txQueue.size >= 4) {
+                        val rx = if (rxQueue.isNotEmpty()) rxQueue.removeFirst() else ShortArray(frameSamples)
+                        val tx = if (txQueue.isNotEmpty()) txQueue.removeFirst() else ShortArray(frameSamples)
                         dataBytes += writeMixedFrame(raf, rx, tx, byteBuf)
                     }
                     if (!running.get() && item == null) {

@@ -32,10 +32,12 @@ object CodecSupport {
     fun offer(preferred: List<String>): List<Codec> {
         val selected = preferred.mapNotNull { Codec.fromSetting(it) }
             .ifEmpty { listOf(Codec.AMR_WB, Codec.AMR_NB, Codec.PCMA, Codec.PCMU) }
-        val avail = selected.filter(::isSupported).toMutableList()
-        if (Codec.PCMA !in avail) avail += Codec.PCMA
-        if (Codec.PCMU !in avail) avail += Codec.PCMU
-        return avail.distinct()
+        val avail = selected.filter(::isSupported).distinct().toMutableList()
+        if (avail.isEmpty()) {
+            avail += Codec.PCMA
+            avail += Codec.PCMU
+        }
+        return avail
     }
 
     /**
@@ -279,43 +281,49 @@ internal class AmrEncoder(
             scratchBytes[(i shl 1) + 1] = ((s ushr 8) and 0xFF).toByte()
         }
 
-        val inIdx = mc.dequeueInputBuffer(12_000L)
-        if (inIdx >= 0) {
-            val inBuf = mc.getInputBuffer(inIdx)
-            if (inBuf != null) {
-                inBuf.clear()
-                inBuf.put(scratchBytes)
-                mc.queueInputBuffer(inIdx, 0, scratchBytes.size, presentationUs, 0)
-                presentationUs += 20_000L
-            }
-        } else {
-            Log.w(TAG, "Input buffer unavailable for ${codec.androidMime}")
-        }
-
-        val isWideband = codec == Codec.AMR_WB
-        val info = bufferInfo
-        var waitUs = 12_000L
-        var retries = 0
-        while (retries < 16) {
-            retries++
-            val outIdx = mc.dequeueOutputBuffer(info, waitUs)
-            when {
-                outIdx >= 0 -> {
-                    val outBuf = mc.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        outBuf.position(info.offset)
-                        outBuf.limit(info.offset + info.size)
-                        val raw = ByteArray(info.size)
-                        outBuf.get(raw)
-                        pendingFrames.addAll(AmrFraming.splitStorageFrames(raw, isWideband))
-                    }
-                    mc.releaseOutputBuffer(outIdx, false)
-                    waitUs = 0L
+        try {
+            val inIdx = mc.dequeueInputBuffer(12_000L)
+            if (inIdx >= 0) {
+                val inBuf = mc.getInputBuffer(inIdx)
+                if (inBuf != null) {
+                    inBuf.clear()
+                    inBuf.put(scratchBytes)
+                    mc.queueInputBuffer(inIdx, 0, scratchBytes.size, presentationUs, 0)
+                    presentationUs += 20_000L
                 }
-                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
-                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
-                else -> break
+            } else {
+                Log.w(TAG, "Input buffer unavailable for ${codec.androidMime}")
             }
+
+            val isWideband = codec == Codec.AMR_WB
+            val info = bufferInfo
+            var waitUs = 12_000L
+            var retries = 0
+            while (retries < 16) {
+                retries++
+                val outIdx = mc.dequeueOutputBuffer(info, waitUs)
+                when {
+                    outIdx >= 0 -> {
+                        val outBuf = mc.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val raw = ByteArray(info.size)
+                            outBuf.get(raw)
+                            pendingFrames.addAll(AmrFraming.splitStorageFrames(raw, isWideband))
+                        }
+                        mc.releaseOutputBuffer(outIdx, false)
+                        waitUs = 0L
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                    else -> break
+                }
+            }
+        } catch (t: Exception) {
+            Log.w(TAG, "Encoder failure for ${codec.androidMime}; resetting codec: ${t.message}")
+            resetEncoderLocked()
+            return@synchronized emptyList()
         }
         if (pendingFrames.isEmpty()) return@synchronized emptyList()
         val drained = ArrayList<ByteArray>(pendingFrames.size)
@@ -323,6 +331,22 @@ internal class AmrEncoder(
             drained.add(pendingFrames.removeFirst())
         }
         return@synchronized drained
+    }
+
+    private fun resetEncoderLocked() {
+        val targetRate = bitrateForMode(codec, activeMode.coerceAtLeast(0))
+        runCatching {
+            mediaCodec?.stop()
+            mediaCodec?.release()
+        }
+        mediaCodec = null
+        pendingFrames.clear()
+        presentationUs = 0L
+        runCatching {
+            openCodec(targetRate)
+        }.onFailure {
+            Log.e(TAG, "Failed resetting ${codec.androidMime} encoder: ${it.message}")
+        }
     }
 
     fun release() = synchronized(lock) {
@@ -400,69 +424,108 @@ internal class AmrEncoder(
 internal class AmrDecoder(private val codec: Codec) {
     private val lock = Any()
     private val bufferInfo = MediaCodec.BufferInfo()
-    private val mc: MediaCodec = CodecSupport.createPreferredCodec(codec.androidMime, encoder = false).also {
-        val fmt = MediaFormat.createAudioFormat(codec.androidMime, codec.clockRate, 1).apply {
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 128)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-        }
-        it.configure(fmt, null, null, 0)
-        it.start()
-        Log.i(TAG, "Started ${codec.androidMime} decoder @${codec.clockRate}Hz")
-    }
+    private var mc: MediaCodec? = openCodec()
     private var presentationUs: Long = 0L
+
+    private fun openCodec(): MediaCodec =
+        CodecSupport.createPreferredCodec(codec.androidMime, encoder = false).also {
+            val fmt = MediaFormat.createAudioFormat(codec.androidMime, codec.clockRate, 1).apply {
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 128)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
+            it.configure(fmt, null, null, 0)
+            it.start()
+            Log.i(TAG, "Started ${codec.androidMime} decoder @${codec.clockRate}Hz")
+        }
 
     fun decode(frame: ByteArray): ShortArray? = synchronized(lock) {
         if (frame.isEmpty()) return@synchronized null
+        val codecInstance = mc ?: return@synchronized null
 
-        val inIdx = mc.dequeueInputBuffer(10_000L)
-        if (inIdx < 0) {
-            Log.w(TAG, "Input buffer unavailable for ${codec.mime}")
+        try {
+            val inIdx = codecInstance.dequeueInputBuffer(10_000L)
+            if (inIdx < 0) {
+                Log.w(TAG, "Input buffer unavailable for ${codec.mime}")
+                return@synchronized null
+            }
+            val inBuf = codecInstance.getInputBuffer(inIdx) ?: return@synchronized null
+            inBuf.clear()
+            inBuf.put(frame)
+            codecInstance.queueInputBuffer(inIdx, 0, frame.size, presentationUs, 0)
+            presentationUs += 20_000L
+
+            val info = bufferInfo
+            var waitUs = 12_000L
+            var firstChunk: ShortArray? = null
+            var extraChunks: MutableList<ShortArray>? = null
+            var retries = 0
+            while (retries < 16) {
+                retries++
+                val outIdx = codecInstance.dequeueOutputBuffer(info, waitUs)
+                when {
+                    outIdx >= 0 -> {
+                        val outBuf: ByteBuffer? = codecInstance.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val count = info.size / 2
+                            if (count > 0) {
+                                val pcm = ShortArray(count)
+                                outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcm)
+                                if (firstChunk == null) {
+                                    firstChunk = pcm
+                                } else {
+                                    val list = extraChunks ?: mutableListOf(firstChunk).also { extraChunks = it }
+                                    list.add(pcm)
+                                }
+                            }
+                        }
+                        codecInstance.releaseOutputBuffer(outIdx, false)
+                        // Keep draining with 0 us so any delayed output frames catch up immediately
+                        waitUs = 0L
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                    else -> break
+                }
+            }
+            val chunks = extraChunks ?: return@synchronized firstChunk
+            val total = chunks.sumOf { it.size }
+            val combined = ShortArray(total)
+            var offset = 0
+            for (chunk in chunks) {
+                System.arraycopy(chunk, 0, combined, offset, chunk.size)
+                offset += chunk.size
+            }
+            return@synchronized combined
+        } catch (t: Exception) {
+            Log.w(TAG, "Decoder failure for ${codec.androidMime}; resetting codec: ${t.message}")
+            resetDecoderLocked()
             return@synchronized null
         }
-        val inBuf = mc.getInputBuffer(inIdx) ?: return@synchronized null
-        inBuf.clear()
-        inBuf.put(frame)
-        mc.queueInputBuffer(inIdx, 0, frame.size, presentationUs, 0)
-        presentationUs += 20_000L
+    }
 
-        val info = bufferInfo
-        var waitUs = 12_000L
-        var decoded: ShortArray? = null
-        var retries = 0
-        while (retries < 16) {
-            retries++
-            val outIdx = mc.dequeueOutputBuffer(info, waitUs)
-            when {
-                outIdx >= 0 -> {
-                    val outBuf: ByteBuffer? = mc.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        outBuf.position(info.offset)
-                        outBuf.limit(info.offset + info.size)
-                        val count = info.size / 2
-                        val pcm = ShortArray(count)
-                        outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(pcm)
-                        decoded = pcm
-                    }
-                    mc.releaseOutputBuffer(outIdx, false)
-                    // Keep draining with 0 us so any delayed output frames catch up immediately
-                    waitUs = 0L
-                }
-                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
-                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
-                else -> break
-            }
+    private fun resetDecoderLocked() {
+        runCatching {
+            mc?.stop()
+            mc?.release()
         }
-        return@synchronized decoded
+        mc = null
+        presentationUs = 0L
+        mc = runCatching { openCodec() }.onFailure {
+            Log.e(TAG, "Failed resetting ${codec.androidMime} decoder: ${it.message}")
+        }.getOrNull()
     }
 
     fun release() = synchronized(lock) {
         runCatching {
-            mc.stop()
-            mc.release()
+            mc?.stop()
+            mc?.release()
         }
+        mc = null
     }
 
     companion object {

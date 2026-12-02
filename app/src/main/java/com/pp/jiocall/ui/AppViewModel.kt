@@ -145,7 +145,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return dial(vm, account.id)
     }
 
-    fun callBack(entry: CallLogEntry) = dial(entry.number)
+    fun callBack(entry: CallLogEntry): String? {
+        val preferredAccountId = accounts.value.firstOrNull {
+            it.enabled && entry.accountTitle.isNotEmpty() && it.title() == entry.accountTitle
+        }?.id
+        return dial(entry.number, preferredAccountId)
+    }
 
     fun answer() = engine.answer()
 
