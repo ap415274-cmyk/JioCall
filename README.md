@@ -36,7 +36,7 @@
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.5-release.apk`](releases/JioCall-v1.5-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.6-release.apk`](releases/JioCall-v1.6-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -75,15 +75,20 @@
 - **Prebuilt `libpjsua2.so` (`arm64-v8a`, `armeabi-v7a`, `x86`)**: Uses native PJSIP/PJSUA2 (`2.17`) on Android via JNI ([`PjsipBackend`](app/src/main/java/com/pp/jiocall/sip/PjsipBackend.kt)) for RFC 3261 signaling (`TLS`, `TCP`, `UDP`), MD5 Digest auth, `100rel`/`PRACK`, SIP Outbound (`+sip.instance`), NAT keep-alives, SDP NAT rewriting (`sdpNatRewriteUse = 1`), Hold/Unhold with mid-dialog glare retry, Call Waiting, Call Forwarding (`302`), Do Not Disturb (`486 Busy Here`), and Caller ID hiding (`Privacy: id`).
 - **Tuned Native Audio & Codecs**:
   - Prioritizes **AMR (`8000 Hz`, OpenCORE AMR-NB)** with `octet-align=1;mode-set=0,1,2,3,4,5,6,7`, alongside **G722**, **PCMA**, and **PCMU** ([`codecSetParam`](app/src/main/java/com/pp/jiocall/sip/PjsipBackend.kt)).
-  - Matches `pjmedia` `clockRate` and `sndClockRate` at `8000 Hz` mono (`noVad = true`, `ecTailLen = 0`, native audio clock, `52000-52200` RTP port range) with Android `MODE_IN_COMMUNICATION` focus/routing coordination ([`CallAudioController`](app/src/main/java/com/pp/jiocall/sip/CallAudioController.kt)).
-  - Supports silent in-call WAV recording via `AudioMediaRecorder`, RFC 2833/4733 DTMF, Speaker/Mute controls, and ITU-T E-model MOS quality telemetry ([`CallQuality`](app/src/main/java/com/pp/jiocall/sip/CallQuality.kt)).
+  - Matches `pjmedia` `clockRate` and `sndClockRate` at `8000 Hz` mono (`noVad = true`, `ecTailLen = 0`, native audio clock, `52000-52200` RTP port range) with Android `MODE_IN_COMMUNICATION` focus/routing coordination and automatic mic/device recovery after concurrent SIM calls or SIM-side mute/unmute ([`CallAudioController`](app/src/main/java/com/pp/jiocall/sip/CallAudioController.kt)).
+  - Supports silent in-call WAV recording via `AudioMediaRecorder`, RFC 2833/4733 DTMF, serialized Hold/Unhold & unmute mic recovery, Speaker/Mute controls, and ITU-T E-model MOS quality telemetry ([`CallQuality`](app/src/main/java/com/pp/jiocall/sip/CallQuality.kt)).
 - **Pure-Kotlin SIP/RTP Fallback Retained**: The original Kotlin signaling/RTP/AMR files ([`SipAccount`](app/src/main/java/com/pp/jiocall/sip/SipAccount.kt), [`RtpAudio`](app/src/main/java/com/pp/jiocall/sip/RtpAudio.kt), [`AmrCodec`](app/src/main/java/com/pp/jiocall/sip/AmrCodec.kt), [`JitterBuffer`](app/src/main/java/com/pp/jiocall/sip/JitterBuffer.kt), etc.) remain intact on disk and automatically run in non-native environments such as JVM unit tests.
 
 ### Dialer UX & Diagnostics
-- **Material 3 Light & Dark Modes**: Clean 3-tab pager (`Dial`, `Recents`, `Contacts`) with fast Compose rendering.
-- **T9 SmartDial & Number Formatting**: Instant contact/digit search with highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
-- **System Call Integration**: Full-screen dark [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), Android `CallStyle` notifications ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), ongoing-call banner, proximity wake lock, and `tel:` / `sip:` deep links.
+- **Material 3 Light & Dark Modes**: Smooth 3-tab pager (`Dial`, `Recents`, `Contacts`) with pre-cached pages (`beyondViewportPageCount = 2`) and GPU-driven Compose transitions.
+- **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
+- **System Call Integration**: Full-screen dynamic-color [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), ongoing-call banner, proximity wake lock, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.6
+- **Concurrent SIM Call & Mute Recovery**: Automatically re-acquires `MODE_IN_COMMUNICATION`, audio focus, and PJSIP's Android sound device (`AudioRecordingCallback`, `ACTION_MICROPHONE_MUTE_CHANGED`, `OnModeChangedListener`) when returning from a SIM call or SIM-side mute.
+- **Reliable Hold & Unmute**: Disables Hold/Record until calls are answered, serializes concurrent Hold/Unhold toggles, and restores full audio/mic capture if a Hold request fails.
+- **Dialer Collapsible Pad & Smooth Transitions**: Scroll-to-collapse dialpad to FAB with tap-to-reopen, compact centered **Call** pill (`152dp × 46dp`), and tear-free dialpad & tab slide animations.
 
 ---
 
