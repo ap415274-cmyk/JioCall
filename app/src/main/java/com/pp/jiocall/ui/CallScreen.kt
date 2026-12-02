@@ -136,9 +136,9 @@ fun CallScreen(
         PhoneUtils.formatForDisplay(call.number).ifEmpty { call.number }
     }
     val callerDisplayName = call.name.ifEmpty { formattedNumber.ifEmpty { "Unknown Caller" } }
-    val isIncomingRinging = !call.outgoing && call.state == CallState.RINGING
+    val isIncomingRinging = !call.outgoing && !call.answered && !call.answering && call.state == CallState.RINGING
     val isCallActive = call.answered && call.state == CallState.ACTIVE
-    val showControls = call.answered || (call.outgoing && (call.state == CallState.DIALING || call.state == CallState.RINGING))
+    val showControls = call.answered || call.answering || (call.outgoing && (call.state == CallState.DIALING || call.state == CallState.RINGING))
 
     val topGlowColor = when {
         isIncomingRinging -> Color(0x3234A853)
@@ -165,11 +165,13 @@ fun CallScreen(
             }
             .drawWithCache {
                 val baseBrush = if (isIncomingRinging) {
+                    // Incoming calls lean green so the screen reads as "ringing" at a glance
+                    // instead of the same blue as an active call.
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFF131B24),
-                            Color(0xFF0C1118),
-                            Color(0xFF070A0E),
+                            Color(0xFF13241C),
+                            Color(0xFF0C1712),
+                            Color(0xFF070D0A),
                         ),
                     )
                 } else {
@@ -271,7 +273,9 @@ fun CallScreen(
                 Spacer(Modifier.size(42.dp))
             }
 
-            Spacer(Modifier.height(10.dp))
+            // Content sits lower on a ringing screen so the caller block and the answer
+            // handles are not separated by a dead band of empty gradient.
+            Spacer(Modifier.weight(if (isIncomingRinging) 0.56f else 0.48f))
 
             // Contact Avatar with single GPU-composited sonar halo on incoming calls
             Box(
@@ -343,7 +347,7 @@ fun CallScreen(
                 )
             }
 
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.weight(if (isIncomingRinging) 0.44f else 0.52f))
 
             // Smooth crossfade between Incoming Ringing pills and One UI / iOS Frosted Glass Panel
             AnimatedContent(
@@ -421,7 +425,7 @@ fun CallScreen(
                                 }
                             }
                         }
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(14.dp))
                     }
                 } else if (controlsVisible) {
                     CallControlsGlassPanel(
@@ -707,24 +711,28 @@ private fun CallStatusRow(
             Spacer(Modifier.width(8.dp))
         }
 
-        val statusText = when (call.state) {
-            CallState.DIALING -> "Calling…"
-            CallState.RINGING -> if (call.outgoing) "Ringing…" else "Incoming call"
-            CallState.HELD -> "Call on hold"
-            CallState.ACTIVE -> {
+        val statusText = when {
+            call.state == CallState.DIALING -> "Calling…"
+            call.state == CallState.RINGING && !call.outgoing && call.answering -> "Connecting…"
+            call.state == CallState.RINGING -> if (call.outgoing) "Ringing…" else "Incoming call"
+            call.state == CallState.HELD -> "Call on hold"
+            call.state == CallState.ACTIVE -> {
                 val m = elapsedSeconds / 60
                 val s = elapsedSeconds % 60
                 String.format(java.util.Locale.US, "%02d:%02d", m, s)
             }
-            CallState.ENDED -> "Call ended"
-            CallState.FAILED -> call.error ?: "Call failed"
+            call.state == CallState.ENDED -> "Call ended"
+            call.state == CallState.FAILED -> call.error ?: "Call failed"
+            else -> ""
         }
 
-        val statusColor = when (call.state) {
-            CallState.ACTIVE -> Color(0xFFF1F5F9)
-            CallState.HELD -> Color(0xFFFFB74D)
-            CallState.FAILED -> Color(0xFFF28B82)
-            CallState.ENDED -> Color(0xFFAAB4C4)
+        val statusColor = when {
+            call.state == CallState.ACTIVE -> Color(0xFFF1F5F9)
+            call.state == CallState.HELD -> Color(0xFFFFB74D)
+            call.state == CallState.FAILED -> Color(0xFFF28B82)
+            call.state == CallState.ENDED -> Color(0xFFAAB4C4)
+            // Ringing incoming is green to match the halo and answer handle.
+            call.state == CallState.RINGING && !call.outgoing && !call.answering -> Color(0xFF9BE3B4)
             else -> Color(0xFF93C5FD)
         }
 

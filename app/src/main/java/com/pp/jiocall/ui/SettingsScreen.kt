@@ -8,6 +8,7 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -126,27 +128,33 @@ fun SettingsScreen(
                 Hint("AMR-WB and AMR are what Jio's IMS expects; PCMA and PCMU work with most PBXs.")
                 Spacer(Modifier.height(8.dp))
             }
-            ToggleRow("Loudspeaker by default", "Route call audio to the speaker", speakerphone) {
-                speakerphone = it
-                onSave(buildSettings(speaker = it))
-            }
-            ToggleRow("Echo cancellation", "Cancel the echo of your own voice", echo) {
-                echo = it
-                onSave(buildSettings(echoCancel = it))
-            }
-            ToggleRow("Ringtone", "Play the ringtone for incoming calls", ringtone) {
-                ringtone = it
-                onSave(buildSettings(playRingtone = it))
+            ToggleCard {
+                ToggleRow("Loudspeaker by default", "Route call audio to the speaker", speakerphone) {
+                    speakerphone = it
+                    onSave(buildSettings(speaker = it))
+                }
+                RowDivider()
+                ToggleRow("Echo cancellation", "Cancel the echo of your own voice", echo) {
+                    echo = it
+                    onSave(buildSettings(echoCancel = it))
+                }
+                RowDivider()
+                ToggleRow("Ringtone", "Play the ringtone for incoming calls", ringtone) {
+                    ringtone = it
+                    onSave(buildSettings(playRingtone = it))
+                }
             }
 
         SectionTitle("JioFiber / AirFiber")
-        ToggleRow(
-            "Refresh router credentials",
-            "Ask the router for new temporary credentials when they expire or stop working",
-            autoRefresh,
-        ) {
-            autoRefresh = it
-            onSave(buildSettings(refreshRouter = it))
+        ToggleCard {
+            ToggleRow(
+                "Refresh router credentials",
+                "Ask the router for new temporary credentials when they expire or stop working",
+                autoRefresh,
+            ) {
+                autoRefresh = it
+                onSave(buildSettings(refreshRouter = it))
+            }
         }
         Card(
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
@@ -164,32 +172,38 @@ fun SettingsScreen(
         }
 
         SectionTitle("Call Recording")
-        ToggleRow(
-            "Auto-record calls",
-            "Automatically record every call once answered. Silent: no beep or sound is sent to the other person",
-            autoRecord,
-        ) {
-            autoRecord = it
-            onSave(buildSettings(recordCalls = it))
+        ToggleCard {
+            ToggleRow(
+                "Auto-record calls",
+                "Automatically record every call once answered. Silent: no beep or sound is sent to the other person",
+                autoRecord,
+            ) {
+                autoRecord = it
+                onSave(buildSettings(recordCalls = it))
+            }
         }
         Hint("Recordings are saved locally as standard 16-bit PCM WAV files. 100% private — zero audio or beeps sent over the wire.")
 
         SectionTitle("Call Features & Rules")
-        ToggleRow("Do Not Disturb (DND)", "Silently reject incoming calls with SIP 486 Busy Here", dnd) {
-            dnd = it
-            onSave(buildSettings(isDnd = it))
-        }
-        ToggleRow("Call Waiting", "Alert with discrete beeps when a second call arrives", callWaiting) {
-            callWaiting = it
-            onSave(buildSettings(isCallWaiting = it))
-        }
-        ToggleRow("Call Forwarding", "Redirect incoming calls via SIP 302 Moved Temporarily", forwarding) {
-            forwarding = it
-            if (!it || forwardingNumber.isNotBlank()) {
-                validationError = null
-                onSave(buildSettings(isForwarding = it).copy(forwardingNumber = forwardingNumber.trim()))
-            } else {
-                validationError = "Enter a forwarding number and tap Save settings."
+        ToggleCard {
+            ToggleRow("Do Not Disturb (DND)", "Silently reject incoming calls with SIP 486 Busy Here", dnd) {
+                dnd = it
+                onSave(buildSettings(isDnd = it))
+            }
+            RowDivider()
+            ToggleRow("Call Waiting", "Alert with discrete beeps when a second call arrives", callWaiting) {
+                callWaiting = it
+                onSave(buildSettings(isCallWaiting = it))
+            }
+            RowDivider()
+            ToggleRow("Call Forwarding", "Redirect incoming calls via SIP 302 Moved Temporarily", forwarding) {
+                forwarding = it
+                if (!it || forwardingNumber.isNotBlank()) {
+                    validationError = null
+                    onSave(buildSettings(isForwarding = it).copy(forwardingNumber = forwardingNumber.trim()))
+                } else {
+                    validationError = "Enter a forwarding number and tap Save settings."
+                }
             }
         }
         if (forwarding) {
@@ -221,31 +235,36 @@ fun SettingsScreen(
         }
 
         SectionTitle("Display & Theme")
-        ToggleRow(
-            "Dark theme",
-            "Google Phone style dark theme with deep dark surfaces and contrast keys",
-            darkMode,
-        ) {
-            darkMode = it
-            onSave(buildSettings(isDarkMode = it))
+        ToggleCard {
+            ToggleRow(
+                "Dark theme",
+                "Google Phone style dark theme with deep dark surfaces and contrast keys",
+                darkMode,
+            ) {
+                darkMode = it
+                onSave(buildSettings(isDarkMode = it))
+            }
         }
 
         SectionTitle("Background & Startup")
-        ToggleRow(
-            "Auto-start on boot",
-            "Automatically start JioCall and incoming call system after device reboot",
-            bootStart,
-        ) {
-            bootStart = it
-            onSave(buildSettings(startOnBoot = it))
-        }
-        ToggleRow(
-            "Keep registered in the background",
-            "A low-priority notification keeps the SIP connection alive for incoming calls",
-            background,
-        ) {
-            background = it
-            onSave(buildSettings(bgService = it))
+        ToggleCard {
+            ToggleRow(
+                "Auto-start on boot",
+                "Automatically start JioCall and incoming call system after device reboot",
+                bootStart,
+            ) {
+                bootStart = it
+                onSave(buildSettings(startOnBoot = it))
+            }
+            RowDivider()
+            ToggleRow(
+                "Keep registered in the background",
+                "A low-priority notification keeps the SIP connection alive for incoming calls",
+                background,
+            ) {
+                background = it
+                onSave(buildSettings(bgService = it))
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val nm = remember(context) { context.getSystemService(NotificationManager::class.java) }
@@ -359,12 +378,35 @@ fun SettingsScreen(
     }
 }
 
+/** Rounded preference group so related switches read as one block instead of a flat list. */
+@Composable
+private fun ToggleCard(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(content = content)
+    }
+}
+
+@Composable
+private fun RowDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(horizontal = 14.dp),
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+    )
+}
+
 @Composable
 private fun ToggleRow(title: String, hint: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {

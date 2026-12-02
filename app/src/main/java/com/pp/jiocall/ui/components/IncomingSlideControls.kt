@@ -30,11 +30,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,7 +99,7 @@ fun IncomingSlideControlBar(
     ) {
         SlideActionHandle(
             iconRes = R.drawable.ic_call_end,
-            label = "Decline",
+            label = "Slide to decline",
             slideHint = "Slide to decline",
             baseColor = Color(0xFFE53935),
             glowColor = Color(0xFFF28B82),
@@ -107,7 +109,7 @@ fun IncomingSlideControlBar(
         )
         SlideActionHandle(
             iconRes = R.drawable.ic_call,
-            label = "Answer",
+            label = "Slide to answer",
             slideHint = "Slide to answer",
             baseColor = Color(0xFF2EB857),
             glowColor = Color(0xFF81C995),
@@ -118,11 +120,11 @@ fun IncomingSlideControlBar(
     }
 }
 
-private val TOUCH_ZONE_SIZE = 136.dp
-private val THUMB_SIZE = 68.dp
-private val ICON_SIZE = 30.dp
-private val TRIGGER_THRESHOLD_DP = 44.dp
-private val MAX_DRAG_DP = 64.dp
+private val TOUCH_ZONE_SIZE = 152.dp
+private val THUMB_SIZE = 64.dp
+private val ICON_SIZE = 28.dp
+private val TRIGGER_THRESHOLD_DP = 36.dp
+private val MAX_DRAG_DP = 38.dp
 private val TAP_SLOP_DP = 10.dp
 
 @Composable
@@ -139,6 +141,7 @@ private fun SlideActionHandle(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val currentOnTrigger by rememberUpdatedState(onTrigger)
 
     val thresholdPx = with(density) { TRIGGER_THRESHOLD_DP.toPx() }
     val maxDragPx = with(density) { MAX_DRAG_DP.toPx() }
@@ -156,12 +159,37 @@ private fun SlideActionHandle(
     val scaleAnim = remember { Animatable(1f) }
     var settleJob by remember { mutableStateOf<Job?>(null) }
 
+    // Safety release: never leave a handle permanently locked or stuck off-center if
+    // the call state transition fails or stalls after triggering.
+    LaunchedEffect(isTriggered) {
+        if (isTriggered) {
+            delay(3_000)
+            isTriggered = false
+            val startOffset = Offset(currentX, currentY)
+            val startScale = currentScale
+            launch {
+                scaleAnim.snapTo(startScale)
+                scaleAnim.animateTo(1f, spring(stiffness = Spring.StiffnessMedium)) {
+                    currentScale = value
+                }
+            }
+            resetSpring.snapTo(startOffset)
+            resetSpring.animateTo(
+                Offset.Zero,
+                spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium),
+            ) {
+                currentX = value.x
+                currentY = value.y
+            }
+        }
+    }
+
     Column(
         modifier = modifier
             .semantics(mergeDescendants = true) {
                 contentDescription = label
                 onClick(label = label) {
-                    onTrigger()
+                    currentOnTrigger()
                     true
                 }
             },
@@ -170,7 +198,7 @@ private fun SlideActionHandle(
         Box(
             modifier = Modifier
                 .size(TOUCH_ZONE_SIZE)
-                .pointerInput(onTrigger) {
+                .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (isTriggered) return@awaitEachGesture
@@ -179,52 +207,63 @@ private fun SlideActionHandle(
                         showTapHint = false
                         currentX = 0f
                         currentY = 0f
-                        currentScale = 1.10f
+                        currentScale = 1.08f
                         var maxTravelPx = 0f
                         var reachedThreshold = false
                         var rawX = 0f
                         var rawY = 0f
+                        var completedNormally = false
 
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
 
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) {
-                                change.consume()
-                                break
-                            }
-                            val delta = change.positionChange()
-                            if (delta.x != 0f || delta.y != 0f) {
-                                change.consume()
-                                rawX += delta.x
-                                rawY += delta.y
-                                val dist = hypot(rawX, rawY)
-                                if (dist > maxTravelPx) maxTravelPx = dist
-                                val factor = if (dist > maxDragPx && dist > 0f) maxDragPx / dist else 1f
-                                currentX = rawX * factor
-                                currentY = rawY * factor
-
-                                val nowCrossed = dist >= thresholdPx
-                                if (nowCrossed && !reachedThreshold) {
-                                    reachedThreshold = true
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    currentScale = 1.18f
-                                } else if (!nowCrossed && reachedThreshold) {
-                                    reachedThreshold = false
-                                    currentScale = 1.10f
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    completedNormally = true
+                                    break
                                 }
+                                val delta = change.positionChange()
+                                if (delta.x != 0f || delta.y != 0f) {
+                                    change.consume()
+                                    rawX += delta.x
+                                    rawY += delta.y
+                                    val dist = hypot(rawX, rawY)
+                                    if (dist > maxTravelPx) maxTravelPx = dist
+                                    val factor = if (dist > maxDragPx && dist > 0f) maxDragPx / dist else 1f
+                                    currentX = rawX * factor
+                                    currentY = rawY * factor
+
+                                    val nowCrossed = dist >= thresholdPx
+                                    if (nowCrossed && !reachedThreshold) {
+                                        reachedThreshold = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        currentScale = 1.12f
+                                    } else if (!nowCrossed && reachedThreshold) {
+                                        reachedThreshold = false
+                                        currentScale = 1.08f
+                                    }
+                                }
+                            }
+                        } finally {
+                            isPressed = false
+                            if (!completedNormally && !isTriggered) {
+                                // Gesture cancelled by system/window change: never strand handle off-center.
+                                currentX = 0f
+                                currentY = 0f
+                                currentScale = 1f
                             }
                         }
 
-                        isPressed = false
+                        if (!completedNormally) return@awaitEachGesture
+
                         val finalDist = hypot(currentX, currentY)
                         if (finalDist >= thresholdPx) {
                             isTriggered = true
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            // Hold triggered visual state cleanly while crossfading to active/closing,
-                            // avoiding any awkward bounce-back before SIP transitions.
-                            onTrigger()
+                            currentOnTrigger()
                         } else {
                             val startOffset = Offset(currentX, currentY)
                             val startScale = currentScale
@@ -335,10 +374,10 @@ private fun SlideActionHandle(
             }
         }
 
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(6.dp))
         Text(
             text = if (showTapHint) slideHint else label,
-            fontSize = 13.5.sp,
+            fontSize = 14.sp,
             fontWeight = if (showTapHint) FontWeight.SemiBold else FontWeight.Medium,
             color = glowColor.copy(alpha = if (showTapHint) 1f else 0.92f),
             textAlign = TextAlign.Center,

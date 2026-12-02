@@ -47,6 +47,7 @@ data class CallSnapshot(
     val startedAt: Long,
     val error: String?,
     val quality: CallQuality? = null,
+    val answering: Boolean = false,
 ) {
     val answered: Boolean get() = state == CallState.ACTIVE || state == CallState.HELD
 
@@ -218,6 +219,9 @@ class SipEngine(private val context: Context, private val store: Store) {
         synchronized(lock) {
             stopRingtone(resetMode = false)
             val call = active ?: return
+            if (call.outgoing || call.answered || call.answering || call.state != CallState.RINGING) return
+            call.answering = true
+            publish(call)
             val agent = agentFor(call) ?: return
             val callerName = call.remoteName.ifEmpty { call.remoteNumber.ifEmpty { "Call" } }
             CallService.showOngoing(context, callerName, "Connecting…", call.startedAt, call.muted, speakerOn)
@@ -231,7 +235,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         synchronized(lock) {
             val waiting = secondary ?: return
             val waitAgent = agentFor(waiting) ?: return
-            if (waiting.outgoing || waiting.state != CallState.RINGING) return
+            if (waiting.outgoing || waiting.answered || waiting.answering || waiting.state != CallState.RINGING) return
 
             val currentActive = active
             if (currentActive != null && currentActive.answered) {
@@ -247,6 +251,7 @@ class SipEngine(private val context: Context, private val store: Store) {
                 secondaryCall.value = null
             }
 
+            waiting.answering = true
             active = waiting
             publish(waiting)
             val waitName = waiting.remoteName.ifEmpty { waiting.remoteNumber.ifEmpty { "Call" } }
@@ -517,6 +522,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         val isActive = call.callId == active?.callId
         val isSecondary = call.callId == secondary?.callId
         val finished = call.state == CallState.ENDED || call.state == CallState.FAILED
+        if (call.answered || finished) call.answering = false
         if (isActive && call.state != CallState.RINGING) stopRingtone(resetMode = finished)
 
         if (finished) {
@@ -646,6 +652,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         startedAt = call.startedAt,
         error = call.error,
         quality = if (call.answered) (call.qualityProvider?.invoke() ?: call.media?.getQuality()) else null,
+        answering = call.answering,
     )
 
     private fun publish(call: SipCall) {

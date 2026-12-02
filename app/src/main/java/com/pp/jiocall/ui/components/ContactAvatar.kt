@@ -115,10 +115,10 @@ fun ContactAvatar(
 
     val image = cachedBitmap ?: bitmapState?.value
     val avatarColor = remember(name) { GooglePhoneColors.getAvatarColor(name) }
+    // Numbers and service codes have no meaningful initial: a person glyph reads better
+    // than the same "1" on every unknown caller in Recents and on the call screen.
     val initial = remember(name) {
-        name.firstOrNull { it.isLetter() }?.uppercaseChar()?.toString()
-            ?: name.firstOrNull { it.isDigit() }?.toString()
-            ?: ""
+        name.firstOrNull { it.isLetter() }?.uppercaseChar()?.toString() ?: ""
     }
 
     val borderModifier = if (borderColor != null) {

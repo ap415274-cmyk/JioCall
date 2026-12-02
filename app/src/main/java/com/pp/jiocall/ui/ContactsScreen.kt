@@ -76,6 +76,55 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
+private fun ContactsEmptyState(
+    isDark: Boolean,
+    query: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(84.dp)
+                .clip(CircleShape)
+                .background(GooglePhoneColors.chipBg(isDark)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_person),
+                contentDescription = null,
+                tint = GooglePhoneColors.highlight(isDark),
+                modifier = Modifier.size(38.dp),
+            )
+        }
+        Spacer(Modifier.height(18.dp))
+        Text(
+            text = if (query.isBlank()) "No contacts yet" else "No matching contacts",
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = GooglePhoneColors.textPrimary(isDark),
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = if (query.isBlank()) {
+                "Contacts saved on this device show up here.\nGrant access or add one to get started."
+            } else {
+                "Try a different name or number"
+            },
+            fontSize = 13.5.sp,
+            lineHeight = 19.sp,
+            color = GooglePhoneColors.textSecondary(isDark),
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
 fun ContactsScreen(
     contacts: List<ContactItem>,
     onImportContacts: () -> Unit,
@@ -305,7 +354,14 @@ fun ContactsScreen(
 
                 Spacer(Modifier.height(10.dp))
 
-                LazyColumn(
+                if (filteredRows.isEmpty()) {
+                    ContactsEmptyState(
+                        isDark = isDark,
+                        query = searchQuery,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 88.dp),
@@ -424,6 +480,7 @@ fun ContactsScreen(
                         }
                     }
                 }
+            }
             }
         }
 

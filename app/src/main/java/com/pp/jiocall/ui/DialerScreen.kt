@@ -165,7 +165,7 @@ fun DialerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 14.dp, bottom = 10.dp, start = 4.dp, end = 4.dp),
+                    .padding(top = 14.dp, bottom = 10.dp, start = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -179,6 +179,9 @@ fun DialerScreen(
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = GooglePhoneColors.textSecondary(isDark),
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
 
                 // Registration / Active Line Selector Pill
@@ -249,9 +252,93 @@ fun DialerScreen(
                         )
                     }
                 }
+
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.size(42.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Options",
+                            tint = GooglePhoneColors.textSecondary(isDark),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                        modifier = Modifier.background(GooglePhoneColors.menuBg(isDark)),
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Accounts", color = GooglePhoneColors.textPrimary(isDark))
+                                    Spacer(Modifier.width(8.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(regStatus.dotColor),
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = regStatus.label,
+                                        fontSize = 12.sp,
+                                        color = regStatus.textColor,
+                                    )
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Default.Person, contentDescription = null, tint = GooglePhoneColors.highlight(isDark))
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenAccounts()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isDark) "Light theme" else "Dark theme", color = GooglePhoneColors.textPrimary(isDark)) },
+                            leadingIcon = {
+                                Icon(
+                                    painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
+                                    contentDescription = null,
+                                    tint = GooglePhoneColors.highlight(isDark),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onToggleDarkMode()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Settings", color = GooglePhoneColors.textPrimary(isDark)) },
+                            leadingIcon = {
+                                Icon(Icons.Default.Settings, contentDescription = null, tint = GooglePhoneColors.highlight(isDark))
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenSettings()
+                            },
+                        )
+                    }
+                }
             }
 
-            if (number.isNotEmpty() && matches.isEmpty()) {
+            if (number.isEmpty() && matches.isEmpty()) {
+                EmptyContactsState(
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f),
+                    onAddContact = {
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_INSERT).apply {
+                                type = ContactsContract.Contacts.CONTENT_TYPE
+                            }
+                            context.startActivity(intent)
+                        }
+                    },
+                )
+            } else if (number.isNotEmpty() && matches.isEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     UnsavedActionCard(
                         icon = {
@@ -383,9 +470,10 @@ fun DialerScreen(
         // Bottom Elevated Dialpad Sheet
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
             color = GooglePhoneColors.surface(isDark),
             border = BorderStroke(1.dp, GooglePhoneColors.cardBorder(isDark)),
+            shadowElevation = 12.dp,
         ) {
             Column(
                 modifier = Modifier
@@ -408,93 +496,23 @@ fun DialerScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp),
+                        .height(56.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        IconButton(onClick = { menuExpanded = true }) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "Options",
-                                tint = GooglePhoneColors.textSecondary(isDark),
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = 10.dp, end = 10.dp)
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(regStatus.dotColor),
-                        )
-                        DropdownMenu(
-                            expanded = menuExpanded,
-                            onDismissRequest = { menuExpanded = false },
-                            modifier = Modifier.background(GooglePhoneColors.menuBg(isDark)),
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text("Accounts", color = GooglePhoneColors.textPrimary(isDark))
-                                        Spacer(Modifier.width(8.dp))
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(regStatus.dotColor),
-                                        )
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(
-                                            text = regStatus.label,
-                                            fontSize = 12.sp,
-                                            color = regStatus.textColor,
-                                        )
-                                    }
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Person, contentDescription = null, tint = GooglePhoneColors.highlight(isDark))
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onOpenAccounts()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text(if (isDark) "Light theme" else "Dark theme", color = GooglePhoneColors.textPrimary(isDark)) },
-                                leadingIcon = {
-                                    Icon(
-                                        painter = painterResource(if (isDark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode),
-                                        contentDescription = null,
-                                        tint = GooglePhoneColors.highlight(isDark),
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onToggleDarkMode()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Settings", color = GooglePhoneColors.textPrimary(isDark)) },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Settings, contentDescription = null, tint = GooglePhoneColors.highlight(isDark))
-                                },
-                                onClick = {
-                                    menuExpanded = false
-                                    onOpenSettings()
-                                },
-                            )
-                        }
-                    }
+                    Spacer(Modifier.size(48.dp))
 
                     Text(
-                        text = displayNumber,
-                        fontSize = numberFontSize,
-                        fontWeight = FontWeight.Medium,
-                        color = GooglePhoneColors.textPrimary(isDark),
+                        text = displayNumber.ifEmpty { "Enter a number" },
+                        fontSize = if (displayNumber.isEmpty()) 19.sp else numberFontSize,
+                        fontWeight = if (displayNumber.isEmpty()) FontWeight.Normal else FontWeight.Medium,
+                        color = if (displayNumber.isEmpty()) {
+                            GooglePhoneColors.textSecondary(isDark).copy(alpha = 0.6f)
+                        } else {
+                            GooglePhoneColors.textPrimary(isDark)
+                        },
                         textAlign = TextAlign.Center,
-                        letterSpacing = 0.5.sp,
+                        letterSpacing = if (displayNumber.isEmpty()) 0.sp else 0.5.sp,
                         modifier = Modifier.weight(1f),
                         maxLines = 1,
                         softWrap = false,
@@ -565,7 +583,10 @@ fun DialerScreen(
                     shape = RoundedCornerShape(28.dp),
                     color = if (canPressCall) GooglePhoneColors.CallGreen else GooglePhoneColors.CallGreen.copy(alpha = 0.45f),
                     border = if (canPressCall) BorderStroke(1.dp, Color(0x30FFFFFF)) else null,
+                    shadowElevation = if (canPressCall) 6.dp else 0.dp,
                     modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp)
                         .clip(RoundedCornerShape(28.dp))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -584,7 +605,7 @@ fun DialerScreen(
                         ),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 36.dp, vertical = 13.dp),
+                        modifier = Modifier.fillMaxSize(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center,
                     ) {
@@ -603,6 +624,83 @@ fun DialerScreen(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Friendly placeholder shown on the dialer when the phonebook is empty,
+ * so the main screen never looks like a blank page above the keypad.
+ */
+@Composable
+private fun EmptyContactsState(
+    isDark: Boolean,
+    onAddContact: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(84.dp)
+                .clip(CircleShape)
+                .background(GooglePhoneColors.chipBg(isDark)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_person),
+                contentDescription = null,
+                tint = GooglePhoneColors.highlight(isDark),
+                modifier = Modifier.size(38.dp),
+            )
+        }
+        Spacer(Modifier.height(18.dp))
+        Text(
+            text = "No contacts yet",
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = GooglePhoneColors.textPrimary(isDark),
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "Contacts you save on this device show up here,\nwith one-tap calling right from the keypad.",
+            fontSize = 13.5.sp,
+            lineHeight = 19.sp,
+            color = GooglePhoneColors.textSecondary(isDark),
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(18.dp))
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = GooglePhoneColors.chipSelectedBg(isDark),
+            border = BorderStroke(1.dp, GooglePhoneColors.highlight(isDark).copy(alpha = 0.35f)),
+            modifier = Modifier
+                .clip(RoundedCornerShape(22.dp))
+                .clickable(onClick = onAddContact),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = null,
+                    tint = GooglePhoneColors.highlight(isDark),
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Add a contact",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = GooglePhoneColors.highlight(isDark),
+                )
             }
         }
     }
@@ -666,10 +764,10 @@ private fun GooglePillKey(
 
     Box(
         modifier = modifier
-            .height(54.dp)
-            .clip(RoundedCornerShape(27.dp))
+            .height(58.dp)
+            .clip(RoundedCornerShape(29.dp))
             .background(GooglePhoneColors.keyBg(isDark))
-            .border(1.dp, GooglePhoneColors.keyBorder(isDark), RoundedCornerShape(27.dp))
+            .border(1.dp, GooglePhoneColors.keyBorder(isDark), RoundedCornerShape(29.dp))
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true, color = rippleColor),

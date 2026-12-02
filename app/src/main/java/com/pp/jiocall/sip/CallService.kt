@@ -24,6 +24,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
+import androidx.compose.ui.graphics.toArgb
 import com.pp.jiocall.App
 import com.pp.jiocall.MainActivity
 import com.pp.jiocall.R
@@ -110,13 +111,15 @@ class CallService : Service() {
                     if (!call.outgoing && call.state == com.pp.jiocall.sip.CallState.RINGING) {
                         dispatchNotification(MODE_INCOMING, callerName, "Incoming call", 0L, false, false)
                     } else {
-                        val statusText = when (call.state) {
+                        val baseText = when (call.state) {
                             com.pp.jiocall.sip.CallState.DIALING -> "Dialing…"
                             com.pp.jiocall.sip.CallState.RINGING -> "Ringing…"
                             com.pp.jiocall.sip.CallState.HELD -> if (call.recording) "On hold • REC" else "Call on hold"
                             com.pp.jiocall.sip.CallState.ACTIVE -> if (call.recording) "Ongoing call • REC" else "Ongoing call"
                             else -> "Call in progress"
                         }
+                        // Name the SIP line so multi-account users can tell calls apart in the shade.
+                        val statusText = if (call.accountTitle.isNotBlank()) "$baseText · ${call.accountTitle}" else baseText
                         dispatchNotification(MODE_ONGOING, callerName, statusText, call.startedAt, call.muted, isSpeaker)
                     }
                 } else {
@@ -567,6 +570,8 @@ class CallService : Service() {
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_call)
             .setOngoing(true)
+            .setShowWhen(false)
+            .setSilent(true)
             .setContentIntent(open)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
@@ -595,7 +600,8 @@ class CallService : Service() {
 
         val declinePending = actionBroadcastPending(3, ACTION_DECLINE)
 
-        val avatarIcon = IconCompat.createWithBitmap(callerAvatarBitmap(callerName, 0xFF1A73E8.toInt()))
+        val avatarBitmap = callerAvatarBitmap(callerName, callerAccentColor(callerName, 0xFF1A73E8.toInt()))
+        val avatarIcon = IconCompat.createWithBitmap(avatarBitmap)
         val caller = androidx.core.app.Person.Builder()
             .setName(callerName)
             .setIcon(avatarIcon)
@@ -608,7 +614,8 @@ class CallService : Service() {
             .setStyle(style)
             .addPerson(caller)
             .setContentTitle("Incoming call")
-            .setContentText(callerName)
+            .setContentText("Incoming call")
+            .setLargeIcon(avatarBitmap)
             .setSmallIcon(R.drawable.ic_call)
             .setColor(0xFF1B72E8.toInt())
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -648,7 +655,8 @@ class CallService : Service() {
         val speakerPending = actionBroadcastPending(13, ACTION_TOGGLE_SPEAKER)
 
         val accentGreen = 0xFF1E8E3E.toInt()
-        val avatarIcon = IconCompat.createWithBitmap(callerAvatarBitmap(callerName, accentGreen))
+        val avatarBitmap = callerAvatarBitmap(callerName, callerAccentColor(callerName, accentGreen))
+        val avatarIcon = IconCompat.createWithBitmap(avatarBitmap)
         val caller = androidx.core.app.Person.Builder()
             .setName(callerName)
             .setIcon(avatarIcon)
@@ -662,6 +670,7 @@ class CallService : Service() {
             .addPerson(caller)
             .setContentTitle(callerName)
             .setContentText(statusText)
+            .setLargeIcon(avatarBitmap)
             .setSmallIcon(R.drawable.ic_call)
             .setColor(accentGreen)
             .setColorized(true)
@@ -690,6 +699,11 @@ class CallService : Service() {
 
         return builder.build()
     }
+
+    /** Matches the in-app avatar palette so the shade and the call screen agree on a caller's colour. */
+    private fun callerAccentColor(name: String, fallback: Int): Int =
+        runCatching { com.pp.jiocall.data.GooglePhoneColors.getAvatarColor(name).toArgb() }
+            .getOrDefault(fallback)
 
     private fun callerAvatarBitmap(name: String, bgColor: Int): Bitmap {
         val initial = name.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "J"

@@ -146,29 +146,32 @@ fun GooglePhoneSearchBar(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            // Live clickable line chip right inside search bar
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(regStatus.chipBg)
-                    .clickable(onClick = onOpenAccounts)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(regStatus.dotColor),
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = regStatus.label,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = regStatus.textColor,
-                        maxLines = 1,
-                    )
+            // Live clickable line chip right inside search bar; hidden while typing so the
+            // query and clear button keep the whole width on small screens.
+            if (query.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(regStatus.chipBg)
+                        .clickable(onClick = onOpenAccounts)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(regStatus.dotColor),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = regStatus.label,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = regStatus.textColor,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 

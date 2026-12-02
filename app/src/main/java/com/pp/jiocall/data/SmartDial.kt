@@ -85,7 +85,8 @@ object GooglePhoneColors {
     )
 
     fun getAvatarColor(name: String): Color {
-        val firstChar = name.firstOrNull { it.isLetter() }?.uppercaseChar() ?: 'A'
+        // Numbers, short codes and unknown IDs get a neutral blue instead of an arbitrary letter colour.
+        val firstChar = name.firstOrNull { it.isLetter() }?.uppercaseChar() ?: return Blue
         val index = (firstChar - 'A').coerceIn(0, Palette.size - 1)
         return Palette[index]
     }

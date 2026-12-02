@@ -560,7 +560,7 @@ internal class PjsipAccountSession(
                     handle.makeCall(sipCall.remoteUri, prm)
                 } catch (e: Exception) {
                     Log.e("JioCall", "PJSIP makeCall failed: ${e.message}", e)
-                    handle.markEnded(CallState.FAILED, e.message ?: "Call failed")
+                    handle.markEnded(CallState.FAILED, friendlyPjsipError(e, "Call failed"))
                 }
             } ?: handle.markEnded(CallState.FAILED, "PJSIP engine not ready")
         }
@@ -569,9 +569,21 @@ internal class PjsipAccountSession(
 
     fun answer(call: SipCall) {
         val handle = calls[call.callId] ?: return
+        if (call.answered || call.state == CallState.ENDED || call.state == CallState.FAILED) return
+        if (!handle.tryMarkAnswering()) return
         scope.launch {
             handle.prepareAudioSession()
             PjsipRuntime.withEndpoint {
+                val preState = runCatching { handle.getInfo().state }.getOrNull()
+                if (preState == pjsip_inv_state.PJSIP_INV_STATE_CONNECTING ||
+                    preState == pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED
+                ) {
+                    return@withEndpoint
+                }
+                if (preState == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED) {
+                    handle.markEnded(CallState.ENDED, "Call ended")
+                    return@withEndpoint
+                }
                 runCatching {
                     val prm = CallOpParam(true).apply {
                         opt.audioCount = 1L
@@ -582,10 +594,38 @@ internal class PjsipAccountSession(
                     handle.answer(prm)
                 }.onFailure { err ->
                     Log.e("JioCall", "PJSIP answer failed: ${err.message}", err)
-                    handle.markEnded(CallState.FAILED, err.message ?: "Answer failed")
+                    val curState = runCatching { handle.getInfo().state }.getOrNull()
+                    if (curState == pjsip_inv_state.PJSIP_INV_STATE_CONNECTING ||
+                        curState == pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED
+                    ) {
+                        return@onFailure
+                    }
+                    if (curState == pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED ||
+                        err.message?.contains("70013") == true ||
+                        err.message?.contains("PJ_EINVALIDOP") == true
+                    ) {
+                        handle.markEnded(CallState.ENDED, "Call ended")
+                    } else {
+                        handle.markEnded(CallState.FAILED, friendlyPjsipError(err, "Answer failed"))
+                    }
                 }
             }
         }
+    }
+
+    private fun friendlyPjsipError(err: Throwable, fallback: String): String {
+        val raw = err.message.orEmpty()
+        if (raw.isBlank()) return fallback
+        if (raw.contains("70013") || raw.contains("PJ_EINVALIDOP")) {
+            return "Call is no longer available"
+        }
+        val descLine = raw.lineSequence()
+            .firstOrNull { it.trimStart().startsWith("Description:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.replace(Regex("\\s*\\(PJ_[^)]+\\)"), "")
+            ?.trim()
+        return descLine?.takeIf { it.isNotEmpty() } ?: fallback
     }
 
     fun hangup(call: SipCall) {
@@ -969,7 +1009,10 @@ internal class PjsipAccountSession(
         @Volatile private var micTransmitting = false
         @Volatile private var cachedQuality: CallQuality? = null
         private val qualityRefreshing = AtomicBoolean(false)
+        private val answerRequested = AtomicBoolean(false)
         val isRecording: Boolean get() = recorder != null
+
+        fun tryMarkAnswering(): Boolean = answerRequested.compareAndSet(false, true)
 
         constructor(acc: PjAccount, sipCall: SipCall) : super(acc) {
             this.sipCall = sipCall
@@ -1019,6 +1062,7 @@ internal class PjsipAccountSession(
                 }
                 pjsip_inv_state.PJSIP_INV_STATE_CONFIRMED -> {
                     ToneGenerator.stopRingback()
+                    sipCall.answering = false
                     if (sipCall.startedAt == 0L) sipCall.startedAt = System.currentTimeMillis()
                     if (!sipCall.onHold) {
                         sipCall.state = CallState.ACTIVE
@@ -1300,7 +1344,8 @@ internal class PjsipAccountSession(
 
         @Synchronized
         fun markEnded(targetState: CallState, reason: String) {
-            if (sipCall.state == CallState.ENDED) return
+            if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return
+            sipCall.answering = false
             sipCall.state = targetState
             sipCall.endedAt = System.currentTimeMillis()
             if (sipCall.error == null) sipCall.error = reason
