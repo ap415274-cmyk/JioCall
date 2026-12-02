@@ -1,12 +1,7 @@
 name: Android CI & Release
 
+# Disabled automatic push/tag runs so pushes never auto-upload unsigned APKs.
 on:
-  push:
-    branches: [ main ]
-    tags:
-      - 'v*'
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -65,12 +60,9 @@ jobs:
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
             OUT="build-artifacts/JioCall-${VERSION_TAG}-release.apk"
             cp app/build/outputs/apk/release/app-release.apk "$OUT"
-          elif [ -f "releases/JioCall-${VERSION_TAG}-release.apk" ]; then
-            OUT="build-artifacts/JioCall-${VERSION_TAG}-release.apk"
-            cp "releases/JioCall-${VERSION_TAG}-release.apk" "$OUT"
           else
-            OUT="build-artifacts/JioCall-${VERSION_TAG}-release-unsigned.apk"
-            cp app/build/outputs/apk/release/app-release-unsigned.apk "$OUT"
+            echo "Signed release APK not found; configure RELEASE_KEYSTORE_* secrets to publish from CI."
+            exit 1
           fi
           echo "apk_path=$OUT" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT"

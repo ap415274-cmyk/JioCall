@@ -160,7 +160,7 @@ On Windows PowerShell, use `.\gradlew.bat` with `JAVA_HOME` set to JDK 17+ / And
 <summary>Optional: Release APK signing configuration (local & GitHub Actions)</summary>
 
 - **Local signing**: create a gitignored `keystore.properties` in the repo root with `storeFile`, `storePassword`, `keyAlias`, and `keyPassword`.
-- **GitHub Actions CI**: set repository secrets `RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD` so tagged releases (`v*`) sign and publish APKs automatically.
+- **GitHub Actions (manual trigger)**: [`release.yml`](.github/workflows/release.yml) uses `workflow_dispatch` only (so pushing code or tags never auto-uploads unsigned APKs); set `RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD` if running it manually.
 
 </details>
 
