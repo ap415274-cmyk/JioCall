@@ -363,6 +363,7 @@ class SipEngine(private val context: Context, private val store: Store) {
 
     fun toggleHold(): Boolean = synchronized(lock) {
         val call = active ?: return false
+        if (!call.answered) return false
         val hold = !call.onHold
         agentFor(call)?.setHold(call, hold)
         hold

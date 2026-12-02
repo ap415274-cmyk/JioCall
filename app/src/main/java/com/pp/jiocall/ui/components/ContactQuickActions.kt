@@ -9,6 +9,8 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -293,8 +295,12 @@ fun ExpandableContactActions(
 
     AnimatedVisibility(
         visible = visible,
-        enter = expandVertically(tween(200)) + fadeIn(tween(160)),
-        exit = shrinkVertically(tween(160)) + fadeOut(tween(120)),
+        enter = expandVertically(
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 380f),
+        ) + fadeIn(tween(220, easing = FastOutSlowInEasing)),
+        exit = shrinkVertically(
+            animationSpec = tween(210, easing = FastOutSlowInEasing),
+        ) + fadeOut(tween(160, easing = FastOutSlowInEasing)),
         modifier = modifier,
     ) {
         val waEnabled = remember(number, whatsAppEnabled) {

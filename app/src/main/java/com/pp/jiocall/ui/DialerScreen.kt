@@ -3,11 +3,20 @@ package com.pp.jiocall.ui
 import android.content.Intent
 import android.provider.ContactsContract
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -15,6 +24,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,11 +44,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -47,16 +59,23 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -75,6 +94,7 @@ import com.pp.jiocall.sip.AccountStatus
 import com.pp.jiocall.ui.components.ContactAvatar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 private val DialpadGrid = listOf(
     listOf("1" to "VM", "2" to "ABC", "3" to "DEF"),
@@ -91,6 +111,7 @@ fun DialerScreen(
     contacts: List<ContactItem> = emptyList(),
     initialNumber: String = "",
     lastNumber: String = "",
+    expandSignal: Int = 0,
     onDial: (String, Long?) -> String?,
     onDialVoicemail: ((Long?) -> Unit)? = null,
     onOpenAccounts: () -> Unit,
@@ -103,10 +124,17 @@ fun DialerScreen(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var number by rememberSaveable { mutableStateOf(initialNumber) }
+    var dialpadExpanded by rememberSaveable { mutableStateOf(true) }
     LaunchedEffect(initialNumber) {
         if (initialNumber.isNotEmpty()) {
             number = initialNumber
+            dialpadExpanded = true
             onInitialNumberConsumed()
+        }
+    }
+    LaunchedEffect(expandSignal) {
+        if (expandSignal > 0) {
+            dialpadExpanded = true
         }
     }
     var menuExpanded by remember { mutableStateOf(false) }
@@ -149,17 +177,43 @@ fun DialerScreen(
         GooglePhoneColors.getRegistrationUiStatus(accounts, statuses, isDark, selectedAccount?.id)
     }
     val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    var dragAccumulator by remember { mutableFloatStateOf(0f) }
 
-    Column(
+    // Collapse the dialpad into the floating dialpad icon as soon as the user scrolls suggestions.
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (scrolling && dialpadExpanded) {
+                dialpadExpanded = false
+            }
+            if (!scrolling) {
+                dragAccumulator = 0f
+            }
+        }
+    }
+    val listNestedScroll = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (dialpadExpanded && source == NestedScrollSource.UserInput && abs(available.y) > 2f) {
+                    dragAccumulator += abs(available.y)
+                    if (dragAccumulator >= 16f) {
+                        dialpadExpanded = false
+                        dragAccumulator = 0f
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(GooglePhoneColors.background(isDark)),
     ) {
-        // Top Area: Contacts / SmartDial Matches List
+        // Top Area: Contacts / SmartDial Matches List (always full-height so Dialpad slide never relayouts LazyColumn)
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
+                .fillMaxSize()
                 .padding(horizontal = 16.dp),
         ) {
             Row(
@@ -325,10 +379,96 @@ fun DialerScreen(
                 }
             }
 
+            // Compact typed-number filter chip shown when the user scrolled and collapsed the dialpad.
+            AnimatedVisibility(
+                visible = !dialpadExpanded && number.isNotEmpty(),
+                enter = expandVertically(
+                    animationSpec = tween(240, easing = FastOutSlowInEasing),
+                ) + fadeIn(tween(220, delayMillis = 40, easing = FastOutSlowInEasing)),
+                exit = shrinkVertically(
+                    animationSpec = tween(200, easing = FastOutSlowInEasing),
+                ) + fadeOut(tween(150, easing = FastOutSlowInEasing)),
+            ) {
+                val formattedChip = remember(number) {
+                    PhoneUtils.formatAsYouType(number).ifEmpty { number }
+                }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = GooglePhoneColors.surfaceElevated(isDark),
+                    border = BorderStroke(1.dp, GooglePhoneColors.cardBorder(isDark)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { dialpadExpanded = true },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_dialpad),
+                            contentDescription = "Show Dialpad",
+                            tint = GooglePhoneColors.highlight(isDark),
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = formattedChip,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = GooglePhoneColors.textPrimary(isDark),
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable { number = "" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Clear number",
+                                tint = GooglePhoneColors.textSecondary(isDark),
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(GooglePhoneColors.CallGreen)
+                                .clickable {
+                                    if (onDial(number, selectedAccount?.id) == null) {
+                                        number = ""
+                                        dialpadExpanded = true
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_call),
+                                contentDescription = "Call $formattedChip",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
             if (number.isEmpty() && matches.isEmpty()) {
                 EmptyContactsState(
                     isDark = isDark,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(bottom = if (dialpadExpanded) 350.dp else 0.dp),
                     onAddContact = {
                         runCatching {
                             val intent = Intent(Intent.ACTION_INSERT).apply {
@@ -386,8 +526,10 @@ fun DialerScreen(
             } else {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 10.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(listNestedScroll),
+                    contentPadding = PaddingValues(bottom = if (dialpadExpanded) 388.dp else 92.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(
@@ -399,9 +541,15 @@ fun DialerScreen(
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = tween(180, easing = FastOutSlowInEasing),
+                                    fadeOutSpec = tween(150),
+                                    placementSpec = spring(dampingRatio = 0.86f, stiffness = 380f),
+                                )
                                 .clip(RoundedCornerShape(16.dp))
                                 .clickable {
                                     number = PhoneUtils.cleanDialInput(contact.number)
+                                    dialpadExpanded = true
                                 },
                             shape = RoundedCornerShape(16.dp),
                             color = GooglePhoneColors.surfaceElevated(isDark),
@@ -467,14 +615,26 @@ fun DialerScreen(
             }
         }
 
-        // Bottom Elevated Dialpad Sheet
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
-            color = GooglePhoneColors.surface(isDark),
-            border = BorderStroke(1.dp, GooglePhoneColors.cardBorder(isDark)),
-            shadowElevation = 12.dp,
+        // Bottom Elevated Dialpad Sheet overlaid cleanly so GPU slideIn/slideOut runs without relayout jank
+        AnimatedVisibility(
+            visible = dialpadExpanded,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = tween(280, easing = FastOutSlowInEasing),
+            ) + fadeIn(tween(200, easing = FastOutSlowInEasing)),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = tween(250, easing = FastOutSlowInEasing),
+            ) + fadeOut(tween(180, easing = FastOutSlowInEasing)),
         ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+                color = GooglePhoneColors.surface(isDark),
+                border = BorderStroke(1.dp, GooglePhoneColors.cardBorder(isDark)),
+                shadowElevation = 12.dp,
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -577,19 +737,35 @@ fun DialerScreen(
 
                 Spacer(Modifier.height(10.dp))
 
-                // Pill Call Action Button
+                // Centered compact Call Action Pill
                 val canPressCall = number.isNotBlank() || lastNumber.isNotBlank()
+                val callInteraction = remember { MutableInteractionSource() }
+                val callPressed by callInteraction.collectIsPressedAsState()
+                val callScale by animateFloatAsState(
+                    targetValue = if (callPressed && canPressCall) 0.94f else 1f,
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                    label = "callScale",
+                )
+                val callBtnBg by animateColorAsState(
+                    targetValue = if (canPressCall) GooglePhoneColors.CallGreen else GooglePhoneColors.CallGreen.copy(alpha = 0.45f),
+                    animationSpec = tween(180, easing = FastOutSlowInEasing),
+                    label = "callBtnBg",
+                )
                 Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = if (canPressCall) GooglePhoneColors.CallGreen else GooglePhoneColors.CallGreen.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(23.dp),
+                    color = callBtnBg,
                     border = if (canPressCall) BorderStroke(1.dp, Color(0x30FFFFFF)) else null,
-                    shadowElevation = if (canPressCall) 6.dp else 0.dp,
+                    shadowElevation = if (canPressCall) 5.dp else 0.dp,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .clip(RoundedCornerShape(28.dp))
+                        .width(152.dp)
+                        .height(46.dp)
+                        .graphicsLayer {
+                            scaleX = callScale
+                            scaleY = callScale
+                        }
+                        .clip(RoundedCornerShape(23.dp))
                         .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
+                            interactionSource = callInteraction,
                             indication = ripple(bounded = true, color = Color.White),
                             enabled = canPressCall,
                             onClick = {
@@ -613,17 +789,44 @@ fun DialerScreen(
                             painter = painterResource(R.drawable.ic_call),
                             contentDescription = "Call",
                             tint = Color.White,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(19.dp),
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(7.dp))
                         Text(
                             text = "Call",
                             color = Color.White,
-                            fontSize = 16.sp,
+                            fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                 }
+            }
+        }
+        }
+
+        // Same bottom-end Dialpad icon as Contacts & Recents when the keypad is collapsed
+        AnimatedVisibility(
+            visible = !dialpadExpanded,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 20.dp, bottom = 22.dp),
+            enter = fadeIn(tween(240, delayMillis = 60, easing = FastOutSlowInEasing)) +
+                scaleIn(initialScale = 0.65f, animationSpec = spring(dampingRatio = 0.78f, stiffness = 380f)),
+            exit = fadeOut(tween(140, easing = FastOutSlowInEasing)) +
+                scaleOut(targetScale = 0.70f, animationSpec = tween(160, easing = FastOutSlowInEasing)),
+        ) {
+            FloatingActionButton(
+                onClick = { dialpadExpanded = true },
+                containerColor = GooglePhoneColors.fabContainer(isDark),
+                contentColor = GooglePhoneColors.fabContent(isDark),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.size(56.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_dialpad),
+                    contentDescription = "Open Dialpad",
+                    modifier = Modifier.size(24.dp),
+                )
             }
         }
     }
@@ -764,10 +967,10 @@ private fun GooglePillKey(
 
     Box(
         modifier = modifier
-            .height(58.dp)
-            .clip(RoundedCornerShape(29.dp))
+            .height(54.dp)
+            .clip(RoundedCornerShape(27.dp))
             .background(GooglePhoneColors.keyBg(isDark))
-            .border(1.dp, GooglePhoneColors.keyBorder(isDark), RoundedCornerShape(29.dp))
+            .border(1.dp, GooglePhoneColors.keyBorder(isDark), RoundedCornerShape(27.dp))
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = ripple(bounded = true, color = rippleColor),

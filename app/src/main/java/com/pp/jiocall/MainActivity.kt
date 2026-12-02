@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
@@ -299,8 +300,13 @@ private fun MainContent(
         view.clearFocus()
     }
 
-    LaunchedEffect(fullScreenDarkCall, openCallTrigger, pagerState.currentPage, route) {
+    LaunchedEffect(fullScreenDarkCall, openCallTrigger, route) {
         dismissKeyboardAndFocus()
+    }
+    LaunchedEffect(pagerState) {
+        androidx.compose.runtime.snapshotFlow { pagerState.settledPage }.collect {
+            dismissKeyboardAndFocus()
+        }
     }
 
     if (!view.isInEditMode) {
@@ -386,6 +392,7 @@ private fun MainContent(
             }
 
             val currentRoute = route
+            var dialpadExpandSignal by rememberSaveable { androidx.compose.runtime.mutableIntStateOf(0) }
 
             Box(
                 modifier = Modifier
@@ -402,60 +409,24 @@ private fun MainContent(
                     snackbarHost = { SnackbarHost(snackbar) },
                     bottomBar = {
                         if ((call == null || isCallMinimized) && route == null) {
-                            val isDark = settings.darkMode
-                            val currentPage = pagerState.currentPage
-                            Column {
-                                HorizontalDivider(
-                                    color = com.pp.jiocall.data.GooglePhoneColors.cardBorder(isDark),
-                                    thickness = 0.8.dp,
-                                )
-                                NavigationBar(
-                                    containerColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavBg(isDark),
-                                ) {
-                                    val navColors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavSelectedIcon(isDark),
-                                        selectedTextColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavSelectedIcon(isDark),
-                                        indicatorColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavIndicator(isDark),
-                                        unselectedIconColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavUnselectedIcon(isDark),
-                                        unselectedTextColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavUnselectedIcon(isDark),
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentPage == 0,
-                                        onClick = {
-                                            dismissKeyboardAndFocus()
-                                            pagerScope.launch { pagerState.animateScrollToPage(0, animationSpec = tween(180)) }
-                                        },
-                                        icon = {
-                                            Icon(
-                                                painter = androidx.compose.ui.res.painterResource(R.drawable.ic_dialpad),
-                                                contentDescription = "Dial",
+                            JioCallBottomNavigationBar(
+                                pagerState = pagerState,
+                                isDark = settings.darkMode,
+                                onSelectTab = { index ->
+                                    dismissKeyboardAndFocus()
+                                    if (index == 0) {
+                                        dialpadExpandSignal++
+                                    }
+                                    pagerScope.launch {
+                                        if (pagerState.currentPage != index) {
+                                            pagerState.animateScrollToPage(
+                                                index,
+                                                animationSpec = tween(280, easing = FastOutSlowInEasing),
                                             )
-                                        },
-                                        label = { Text("Dial") },
-                                        colors = navColors,
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentPage == 1,
-                                        onClick = {
-                                            dismissKeyboardAndFocus()
-                                            pagerScope.launch { pagerState.animateScrollToPage(1, animationSpec = tween(180)) }
-                                        },
-                                        icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Recents") },
-                                        label = { Text("Recents") },
-                                        colors = navColors,
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentPage == 2,
-                                        onClick = {
-                                            dismissKeyboardAndFocus()
-                                            pagerScope.launch { pagerState.animateScrollToPage(2, animationSpec = tween(180)) }
-                                        },
-                                        icon = { Icon(Icons.Default.Person, contentDescription = "Contacts") },
-                                        label = { Text("Contacts") },
-                                        colors = navColors,
-                                    )
-                                }
-                            }
+                                        }
+                                    }
+                                },
+                            )
                         }
                     },
                 ) { padding ->
@@ -497,7 +468,8 @@ private fun MainContent(
                     val openDialTab = remember(pagerScope, pagerState) {
                         {
                             dismissKeyboardAndFocus()
-                            pagerScope.launch { pagerState.animateScrollToPage(0, animationSpec = tween(180)) }
+                            dialpadExpandSignal++
+                            pagerScope.launch { pagerState.animateScrollToPage(0, animationSpec = tween(280, easing = FastOutSlowInEasing)) }
                             Unit
                         }
                     }
@@ -510,7 +482,7 @@ private fun MainContent(
                     ) {
                         HorizontalPager(
                             state = pagerState,
-                            beyondViewportPageCount = 1,
+                            beyondViewportPageCount = 2,
                             userScrollEnabled = false,
                             modifier = Modifier.fillMaxSize(),
                         ) { page ->
@@ -521,6 +493,7 @@ private fun MainContent(
                                     contacts = contacts,
                                     initialNumber = externalDialNumber.orEmpty(),
                                     lastNumber = lastOutgoing,
+                                    expandSignal = dialpadExpandSignal,
                                     onDial = dialFromDialer,
                                     onDialVoicemail = dialVoicemail,
                                     onOpenAccounts = openAccounts,
@@ -576,12 +549,12 @@ private fun MainContent(
                     visible = currentRoute != null,
                     enter = slideInVertically(
                         initialOffsetY = { it / 6 },
-                        animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
-                    ) + fadeIn(animationSpec = tween(220)),
+                        animationSpec = spring(dampingRatio = 0.88f, stiffness = 360f),
+                    ) + fadeIn(animationSpec = tween(260, easing = FastOutSlowInEasing)),
                     exit = slideOutVertically(
                         targetOffsetY = { it / 6 },
-                        animationSpec = tween(200, easing = FastOutSlowInEasing),
-                    ) + fadeOut(animationSpec = tween(160)),
+                        animationSpec = tween(240, easing = FastOutSlowInEasing),
+                    ) + fadeOut(animationSpec = tween(190, easing = FastOutSlowInEasing)),
                 ) {
                     val routeBackdropInteraction = remember { MutableInteractionSource() }
                     Surface(
@@ -735,6 +708,58 @@ private fun MainContent(
             isCallMinimized = true
         } else {
             (callContext as? Activity)?.moveTaskToBack(true)
+        }
+    }
+}
+
+@Composable
+private fun JioCallBottomNavigationBar(
+    pagerState: PagerState,
+    isDark: Boolean,
+    onSelectTab: (Int) -> Unit,
+) {
+    val selectedPage = pagerState.targetPage
+    Column {
+        HorizontalDivider(
+            color = com.pp.jiocall.data.GooglePhoneColors.cardBorder(isDark),
+            thickness = 0.8.dp,
+        )
+        NavigationBar(
+            containerColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavBg(isDark),
+        ) {
+            val navColors = NavigationBarItemDefaults.colors(
+                selectedIconColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavSelectedIcon(isDark),
+                selectedTextColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavSelectedIcon(isDark),
+                indicatorColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavIndicator(isDark),
+                unselectedIconColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavUnselectedIcon(isDark),
+                unselectedTextColor = com.pp.jiocall.data.GooglePhoneColors.bottomNavUnselectedIcon(isDark),
+            )
+            NavigationBarItem(
+                selected = selectedPage == 0,
+                onClick = { onSelectTab(0) },
+                icon = {
+                    Icon(
+                        painter = androidx.compose.ui.res.painterResource(R.drawable.ic_dialpad),
+                        contentDescription = "Dial",
+                    )
+                },
+                label = { Text("Dial") },
+                colors = navColors,
+            )
+            NavigationBarItem(
+                selected = selectedPage == 1,
+                onClick = { onSelectTab(1) },
+                icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Recents") },
+                label = { Text("Recents") },
+                colors = navColors,
+            )
+            NavigationBarItem(
+                selected = selectedPage == 2,
+                onClick = { onSelectTab(2) },
+                icon = { Icon(Icons.Default.Person, contentDescription = "Contacts") },
+                label = { Text("Contacts") },
+                colors = navColors,
+            )
         }
     }
 }

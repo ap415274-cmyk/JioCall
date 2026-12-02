@@ -51,6 +51,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
@@ -838,12 +839,16 @@ private fun CallControlsGlassPanel(
                     icon = painterResource(if (call.onHold) R.drawable.ic_play_arrow else R.drawable.ic_pause),
                     label = if (call.onHold) "Unhold" else "Hold",
                     active = call.onHold,
+                    enabled = call.answered,
+                    activeColor = Color(0xFFFDE68A),
+                    activeContentColor = Color(0xFF451A03),
                     onClick = onHold,
                 )
                 CallActionButton(
                     icon = painterResource(R.drawable.ic_record),
                     label = if (call.recording) "Recording" else "Record",
                     active = call.recording,
+                    enabled = call.answered,
                     activeColor = Color(0xFFD93025),
                     activeContentColor = Color.White,
                     onClick = onRecord,
@@ -878,6 +883,7 @@ private fun CallActionButton(
     icon: Painter,
     label: String,
     active: Boolean,
+    enabled: Boolean = true,
     activeColor: Color = Color(0xFFF1F5F9),
     activeContentColor: Color = Color(0xFF0F172A),
     onClick: () -> Unit,
@@ -885,7 +891,7 @@ private fun CallActionButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.90f else 1f,
+        targetValue = if (pressed && enabled) 0.90f else 1f,
         animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
         label = "actionScale",
     )
@@ -900,7 +906,9 @@ private fun CallActionButton(
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.width(84.dp),
+        modifier = Modifier
+            .width(84.dp)
+            .alpha(if (enabled) 1f else 0.42f),
     ) {
         Box(
             modifier = Modifier
@@ -912,7 +920,12 @@ private fun CallActionButton(
                 .clip(CircleShape)
                 .background(containerColor)
                 .border(1.dp, borderColor, CircleShape)
-                .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = interaction,
+                    indication = null,
+                    onClick = onClick,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(

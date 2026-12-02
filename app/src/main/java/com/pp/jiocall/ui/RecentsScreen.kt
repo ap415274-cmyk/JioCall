@@ -1,5 +1,9 @@
 package com.pp.jiocall.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -278,7 +282,15 @@ fun RecentsScreen(
                         val nameWithCount = if (item.count > 1) "$displayName (${item.count})" else displayName
                         val isMissed = entry.missed
 
-                        Column(modifier = Modifier.fillMaxWidth()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateItem(
+                                    fadeInSpec = tween(180, easing = FastOutSlowInEasing),
+                                    fadeOutSpec = tween(150),
+                                    placementSpec = spring(dampingRatio = 0.86f, stiffness = 380f),
+                                ),
+                        ) {
                             if (item.isFirstInBucket && searchQuery.isEmpty() && activeFilter == RecentsFilter.ALL) {
                                 Text(
                                     text = item.dateBucket,
@@ -289,6 +301,17 @@ fun RecentsScreen(
                                 )
                             }
 
+                            val cardBg by animateColorAsState(
+                                targetValue = if (isExpanded) GooglePhoneColors.surface(isDark) else GooglePhoneColors.surfaceElevated(isDark),
+                                animationSpec = tween(200, easing = FastOutSlowInEasing),
+                                label = "recentCardBg",
+                            )
+                            val cardBorder by animateColorAsState(
+                                targetValue = if (isExpanded) GooglePhoneColors.highlight(isDark).copy(alpha = 0.35f) else GooglePhoneColors.cardBorder(isDark),
+                                animationSpec = tween(200, easing = FastOutSlowInEasing),
+                                label = "recentCardBorder",
+                            )
+
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -297,11 +320,8 @@ fun RecentsScreen(
                                         expandedKey = if (isExpanded) null else item.key
                                     },
                                 shape = RoundedCornerShape(18.dp),
-                                color = if (isExpanded) GooglePhoneColors.surface(isDark) else GooglePhoneColors.surfaceElevated(isDark),
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (isExpanded) GooglePhoneColors.highlight(isDark).copy(alpha = 0.35f) else GooglePhoneColors.cardBorder(isDark),
-                                ),
+                                color = cardBg,
+                                border = BorderStroke(1.dp, cardBorder),
                             ) {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     Row(

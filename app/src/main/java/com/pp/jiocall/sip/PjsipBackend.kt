@@ -644,8 +644,16 @@ internal class PjsipAccountSession(
     fun setMuted(call: SipCall, muted: Boolean) {
         call.muted = muted
         val handle = calls[call.callId]
-        scope.launch { handle?.applyMuteAndSpeaker() }
         notifyCallUpdate(call)
+        if (handle != null) {
+            scope.launch {
+                if (!muted && !call.onHold) {
+                    handle.applyUnmuteWithMicRecovery()
+                } else {
+                    handle.applyMuteAndSpeaker()
+                }
+            }
+        }
     }
 
     fun setSpeaker(speaker: Boolean) {
@@ -665,59 +673,12 @@ internal class PjsipAccountSession(
     }
 
     fun setHold(call: SipCall, hold: Boolean) {
-        if (!call.answered) return
+        if (!call.answered || call.state == CallState.ENDED || call.state == CallState.FAILED) return
         val handle = calls[call.callId] ?: return
         call.onHold = hold
         call.state = if (hold) CallState.HELD else CallState.ACTIVE
         notifyCallUpdate(call)
-        scope.launch {
-            var lastErr: Throwable? = null
-            for (attempt in 0..4) {
-                if (calls[call.callId] == null || call.onHold != hold ||
-                    call.state == CallState.ENDED || call.state == CallState.FAILED
-                ) {
-                    return@launch
-                }
-                var busyError: Throwable? = null
-                val ok = PjsipRuntime.withEndpoint {
-                    try {
-                        if (hold) {
-                            handle.pauseAudioRouting()
-                            handle.setHold(CallOpParam(true))
-                        } else {
-                            val prm = CallOpParam(true).apply {
-                                opt.audioCount = 1L
-                                opt.videoCount = 0L
-                                opt.flag = pjsua_call_flag.PJSUA_CALL_UNHOLD.toLong()
-                            }
-                            handle.reinvite(prm)
-                        }
-                        true
-                    } catch (err: Throwable) {
-                        busyError = err
-                        false
-                    }
-                } ?: false
-                if (ok) {
-                    lastErr = null
-                    break
-                }
-                lastErr = busyError
-                val msg = busyError?.message.orEmpty()
-                val retryable = msg.contains("PJ_EINVALIDOP", ignoreCase = true) ||
-                    msg.contains("70013") ||
-                    msg.contains("PJSIP_EBUSY", ignoreCase = true) ||
-                    msg.contains("171001")
-                if (!retryable || attempt == 4) break
-                delay(300L)
-            }
-            if (lastErr != null && call.onHold == hold) {
-                Log.w("JioCall", "PJSIP hold($hold) failed: ${lastErr.message}")
-                call.onHold = !hold
-                call.state = if (call.onHold) CallState.HELD else CallState.ACTIVE
-                notifyCallUpdate(call)
-            }
-        }
+        handle.scheduleHoldTransition(hold)
     }
 
     fun isRecording(callId: String): Boolean {
@@ -1010,9 +971,94 @@ internal class PjsipAccountSession(
         @Volatile private var cachedQuality: CallQuality? = null
         private val qualityRefreshing = AtomicBoolean(false)
         private val answerRequested = AtomicBoolean(false)
+        private val holdLock = Any()
+        private var holdJob: Job? = null
+        @Volatile private var lastReopenAtMs: Long = 0L
         val isRecording: Boolean get() = recorder != null
 
         fun tryMarkAnswering(): Boolean = answerRequested.compareAndSet(false, true)
+
+        fun scheduleHoldTransition(hold: Boolean) {
+            synchronized(holdLock) {
+                holdJob?.cancel()
+                val job = scope.launch {
+                    val myJob = coroutineContext[Job]
+                    if (!hold) {
+                        prepareAudioSession()
+                    }
+                    var lastErr: Throwable? = null
+                    for (attempt in 0..4) {
+                        if (calls[sipCall.callId] == null || sipCall.onHold != hold ||
+                            sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED
+                        ) {
+                            return@launch
+                        }
+                        var busyError: Throwable? = null
+                        val ok = PjsipRuntime.withEndpoint {
+                            try {
+                                if (hold) {
+                                    pauseAudioRouting()
+                                    setHold(CallOpParam(true))
+                                } else {
+                                    val prm = CallOpParam(true).apply {
+                                        opt.audioCount = 1L
+                                        opt.videoCount = 0L
+                                        opt.flag = pjsua_call_flag.PJSUA_CALL_UNHOLD.toLong()
+                                    }
+                                    reinvite(prm)
+                                }
+                                true
+                            } catch (err: Throwable) {
+                                busyError = err
+                                false
+                            }
+                        } ?: false
+                        if (ok) {
+                            lastErr = null
+                            break
+                        }
+                        lastErr = busyError
+                        val msg = busyError?.message.orEmpty()
+                        val retryable = msg.contains("PJ_EINVALIDOP", ignoreCase = true) ||
+                            msg.contains("70013") ||
+                            msg.contains("PJSIP_EBUSY", ignoreCase = true) ||
+                            msg.contains("171001")
+                        if (!retryable || attempt == 4) break
+                        delay(300L)
+                    }
+                    if (lastErr != null && sipCall.onHold == hold) {
+                        Log.w("JioCall", "PJSIP hold($hold) failed: ${lastErr.message}")
+                        sipCall.onHold = !hold
+                        sipCall.state = if (sipCall.onHold) CallState.HELD else CallState.ACTIVE
+                        notifyCallUpdate(sipCall)
+                        if (!sipCall.onHold) {
+                            prepareAudioSession()
+                            PjsipRuntime.withEndpoint {
+                                connectMedia(stopRingback = true)
+                                applyMuteAndSpeaker()
+                            }
+                        }
+                    } else if (!hold && sipCall.onHold == false &&
+                        sipCall.state != CallState.ENDED && sipCall.state != CallState.FAILED
+                    ) {
+                        // Ensure playback and capture re-attach even if remote re-INVITE kept SDP identical.
+                        val needsBounce = ensureAudioControllerReady()
+                        PjsipRuntime.withEndpoint { ep ->
+                            if (needsBounce || !ep.audDevManager().sndIsActive() || !mediaConnected) {
+                                reopenSoundDeviceLocked(ep)
+                            } else {
+                                connectMedia(stopRingback = true)
+                                applyMuteAndSpeaker()
+                            }
+                        }
+                    }
+                    synchronized(holdLock) {
+                        if (holdJob === myJob) holdJob = null
+                    }
+                }
+                holdJob = job
+            }
+        }
 
         constructor(acc: PjAccount, sipCall: SipCall) : super(acc) {
             this.sipCall = sipCall
@@ -1117,21 +1163,52 @@ internal class PjsipAccountSession(
                 }
             }
             if (hasRemoteActive && !sipCall.onHold) {
-                connectMedia(stopRingback = sipCall.answered)
+                if (audioController != null) {
+                    connectMedia(stopRingback = sipCall.answered)
+                } else {
+                    scope.launch {
+                        prepareAudioSession()
+                        PjsipRuntime.withEndpoint { connectMedia(stopRingback = sipCall.answered) }
+                    }
+                }
             } else if (anyHeld || sipCall.onHold) {
                 pauseAudioRouting()
             }
         }
 
+        private fun createAudioController(): CallAudioController =
+            CallAudioController(context) { forceReopen ->
+                scope.launch { recoverMicAfterExternalInterruption(forceReopen) }
+            }
+
         @Synchronized
         fun prepareAudioSession() {
             if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return
+            val existing = audioController
+            if (existing != null) {
+                existing.ensureMicReady(currentSpeaker)
+                return
+            }
             CallService.awaitMicrophoneForeground(context)
-            val ctrl = audioController ?: CallAudioController(context).also {
+            createAudioController().also {
                 audioController = it
                 it.acquireSession(currentSpeaker)
             }
-            ctrl.setSpeaker(currentSpeaker)
+        }
+
+        @Synchronized
+        private fun ensureAudioControllerReady(): Boolean {
+            if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return false
+            val existing = audioController
+            if (existing != null) {
+                return existing.ensureMicReady(currentSpeaker)
+            }
+            CallService.awaitMicrophoneForeground(context)
+            createAudioController().also {
+                audioController = it
+                it.acquireSession(currentSpeaker)
+            }
+            return false
         }
 
         private fun findCallAudioMedia(): AudioMedia? {
@@ -1159,7 +1236,7 @@ internal class PjsipAccountSession(
 
             if (stopRingback) ToneGenerator.stopRingback()
 
-            val ctrl = audioController ?: CallAudioController(context).also {
+            val ctrl = audioController ?: createAudioController().also {
                 audioController = it
                 it.acquireSession(currentSpeaker)
             }
@@ -1172,7 +1249,7 @@ internal class PjsipAccountSession(
             Log.i(
                 "JioCall",
                 "PJSIP connectMedia ${sipCall.remoteNumber}: callSlot=${callAud.portId} " +
-                    "playSlot=${playDev?.portId} capSlot=${capDev?.portId} speaker=$currentSpeaker",
+                    "playSlot=${playDev?.portId} capSlot=${capDev?.portId} speaker=$currentSpeaker muted=${sipCall.muted}",
             )
 
             if (playDev != null) {
@@ -1185,49 +1262,149 @@ internal class PjsipAccountSession(
                 runCatching {
                     capDev.startTransmit(callAud)
                     micTransmitting = true
+                }.onFailure { err ->
+                    Log.w("JioCall", "PJSIP connectMedia cap startTransmit failed: ${err.message}")
+                    micTransmitting = false
                 }
             }
             runCatching { adm.outputVolume = 100L }
+            runCatching { adm.inputVolume = 100L }
             applyVolumeLevels(callAud, capDev)
             mediaConnected = true
             return true
         }
 
         @Synchronized
+        private fun reopenSoundDeviceLocked(ep: Endpoint) {
+            if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED || sipCall.onHold) return
+            val adm = ep.audDevManager()
+            val rawCap = runCatching { adm.captureDev }.getOrDefault(-1)
+            val rawPlay = runCatching { adm.playbackDev }.getOrDefault(-2)
+            val sndActive = runCatching { adm.sndIsActive() }.getOrDefault(false)
+            val now = System.currentTimeMillis()
+            if (now - lastReopenAtMs < 300L && sndActive && rawCap != -3 && rawPlay != -3 && mediaConnected) {
+                applyMuteAndSpeaker()
+                return
+            }
+            // PJSIP uses -1 (default capture), -2 (default playback), and -3 (no/invalid dev).
+            val targetCap = if (rawCap >= -1) rawCap else -1
+            val targetPlay = if (rawPlay == -2 || rawPlay >= 0) rawPlay else -2
+            val callAud = findCallAudioMedia()
+            val oldCap = runCatching { adm.captureDevMedia }.getOrNull()
+            val oldPlay = runCatching { adm.playbackDevMedia }.getOrNull()
+            if (callAud != null) {
+                if (oldCap != null && micTransmitting) {
+                    runCatching { oldCap.stopTransmit(callAud) }
+                }
+                if (oldPlay != null && mediaConnected) {
+                    runCatching { callAud.stopTransmit(oldPlay) }
+                }
+                recorder?.let { rec ->
+                    if (oldCap != null) runCatching { oldCap.stopTransmit(rec) }
+                }
+            }
+            micTransmitting = false
+            mediaConnected = false
+            runCatching { adm.setNoDev() }
+            runCatching { adm.setCaptureDev(targetCap) }
+            runCatching { adm.setPlaybackDev(targetPlay) }
+            runCatching { adm.setSndDevMode(0L) }
+            lastReopenAtMs = System.currentTimeMillis()
+            audioController?.consumePendingDeviceReopen()
+            val reopenedCap = runCatching { adm.captureDev }.getOrNull()
+            val reopenedPlay = runCatching { adm.playbackDev }.getOrNull()
+            val reopenedActive = runCatching { adm.sndIsActive() }.getOrNull()
+            Log.i(
+                "JioCall",
+                "PJSIP reopened Android sound device (targetCap=$targetCap targetPlay=$targetPlay -> cap=$reopenedCap play=$reopenedPlay active=$reopenedActive)",
+            )
+            connectMedia(stopRingback = true)
+            recorder?.let { rec ->
+                val newCap = runCatching { adm.captureDevMedia }.getOrNull()
+                if (newCap != null && !sipCall.muted && !sipCall.onHold) {
+                    runCatching { newCap.startTransmit(rec) }
+                }
+            }
+        }
+
+        @Synchronized
         fun pauseAudioRouting() {
             val ep = PjsipRuntime.withEndpoint { it }
             if (ep != null) {
-                val callAud = runCatching { getAudioMedia(-1) }.getOrNull()
+                val callAud = findCallAudioMedia()
                 val capDev = runCatching { ep.audDevManager().captureDevMedia }.getOrNull()
                 val playDev = runCatching { ep.audDevManager().playbackDevMedia }.getOrNull()
                 if (callAud != null && capDev != null && micTransmitting) {
                     runCatching { capDev.stopTransmit(callAud) }
-                    micTransmitting = false
                 }
+                micTransmitting = false
                 if (callAud != null && playDev != null && mediaConnected) {
                     runCatching { callAud.stopTransmit(playDev) }
                 }
+            } else {
+                micTransmitting = false
             }
             mediaConnected = false
             audioController?.release()
             audioController = null
         }
 
+        fun applyUnmuteWithMicRecovery() {
+            if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED || sipCall.onHold) return
+            val needsBounce = ensureAudioControllerReady()
+            reopenOrReapplyMic(forceReopen = needsBounce, requireActiveState = false)
+        }
+
+        private fun recoverMicAfterExternalInterruption(forceReopen: Boolean) {
+            if (sipCall.state != CallState.ACTIVE || sipCall.onHold || sipCall.muted) return
+            val ctrl = audioController ?: return
+            val controllerFlagged = ctrl.ensureMicReady(currentSpeaker)
+            reopenOrReapplyMic(forceReopen = forceReopen || controllerFlagged, requireActiveState = true)
+        }
+
+        private fun reopenOrReapplyMic(forceReopen: Boolean, requireActiveState: Boolean) {
+            PjsipRuntime.withEndpoint { ep ->
+                synchronized(this) {
+                    val stateInvalid = if (requireActiveState) {
+                        sipCall.state != CallState.ACTIVE
+                    } else {
+                        sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED
+                    }
+                    if (stateInvalid || sipCall.onHold || sipCall.muted) {
+                        return@synchronized
+                    }
+                    val adm = ep.audDevManager()
+                    if (forceReopen || !adm.sndIsActive() || !mediaConnected) {
+                        reopenSoundDeviceLocked(ep)
+                    } else {
+                        applyMuteAndSpeaker()
+                    }
+                }
+            }
+        }
+
         @Synchronized
         fun applyMuteAndSpeaker() {
             PjsipRuntime.withEndpoint { ep ->
-                val callAud = runCatching { getAudioMedia(-1) }.getOrNull() ?: return@withEndpoint
-                val capDev = runCatching { ep.audDevManager().captureDevMedia }.getOrNull() ?: return@withEndpoint
+                val callAud = findCallAudioMedia() ?: return@withEndpoint
+                val adm = ep.audDevManager()
+                val capDev = runCatching { adm.captureDevMedia }.getOrNull() ?: return@withEndpoint
                 if (sipCall.muted || sipCall.onHold) {
                     if (micTransmitting) {
                         runCatching { capDev.stopTransmit(callAud) }
-                        micTransmitting = false
                     }
+                    micTransmitting = false
                 } else {
                     if (!micTransmitting && sipCall.state != CallState.ENDED && sipCall.state != CallState.FAILED) {
-                        runCatching { capDev.startTransmit(callAud) }
-                        micTransmitting = true
+                        runCatching {
+                            capDev.startTransmit(callAud)
+                            micTransmitting = true
+                        }.onFailure { err ->
+                            Log.w("JioCall", "PJSIP unmute startTransmit failed: ${err.message}")
+                            micTransmitting = false
+                        }
                     }
+                    runCatching { adm.inputVolume = 100L }
                     applyVolumeLevels(callAud, capDev)
                 }
             }
@@ -1236,7 +1413,7 @@ internal class PjsipAccountSession(
         fun setSpeakerRoute(speaker: Boolean) {
             audioController?.setSpeaker(speaker)
             PjsipRuntime.withEndpoint { ep ->
-                val callAud = runCatching { getAudioMedia(-1) }.getOrNull() ?: return@withEndpoint
+                val callAud = findCallAudioMedia() ?: return@withEndpoint
                 val capDev = runCatching { ep.audDevManager().captureDevMedia }.getOrNull()
                 applyVolumeLevels(callAud, capDev)
             }
@@ -1252,7 +1429,7 @@ internal class PjsipAccountSession(
         fun startWavRecording(output: File): Boolean {
             if (recorder != null) return true
             return PjsipRuntime.withEndpoint { ep ->
-                val callAud = getAudioMedia(-1) ?: return@withEndpoint false
+                val callAud = findCallAudioMedia() ?: return@withEndpoint false
                 val rec = AudioMediaRecorder()
                 rec.createRecorder(output.absolutePath)
                 callAud.startTransmit(rec)
@@ -1270,7 +1447,7 @@ internal class PjsipAccountSession(
             val out = recordingFile
             recordingFile = null
             PjsipRuntime.withEndpoint { ep ->
-                val callAud = runCatching { getAudioMedia(-1) }.getOrNull()
+                val callAud = findCallAudioMedia()
                 val capDev = runCatching { ep.audDevManager().captureDevMedia }.getOrNull()
                 if (callAud != null) runCatching { callAud.stopTransmit(rec) }
                 if (capDev != null) runCatching { capDev.stopTransmit(rec) }
