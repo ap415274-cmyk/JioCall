@@ -7,7 +7,7 @@ internal data class MediaPlan(
     val host: String,
     val port: Int,
     val octetAligned: Boolean,
-    val dtmfPt: Int,
+    val dtmfPt: Int?,
     val dtmfRate: Int,
     val remote: Sdp.Remote,
     val modeSet: Set<Int>? = null,
@@ -59,7 +59,12 @@ internal fun planMedia(
     // pjmedia's AMR factory defaults the same way.
     val octetAligned = if (codec.isAmr) (amrOctetAligned ?: (remote.octetAligned[remotePt] == true)) else false
     val explicitAlign = remote.octetAligned.containsKey(remotePt)
-    val matchedDtmfPt = remote.dtmfPts[codec.clockRate] ?: remote.dtmfPt ?: if (codec == Codec.AMR_WB) 120 else Sdp.DTMF_PT
+    val hasRemoteDtmf = remote.dtmfPts.isNotEmpty() || remote.dtmfPt != null
+    val matchedDtmfPt = if (hasRemoteDtmf) {
+        remote.dtmfPts[codec.clockRate] ?: remote.dtmfPt
+    } else {
+        null
+    }
     val matchedDtmfRate = if (remote.dtmfPts.containsKey(codec.clockRate)) codec.clockRate else (remote.dtmfRate ?: codec.clockRate)
     return MediaPlan(
         codec = codec,

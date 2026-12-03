@@ -112,13 +112,30 @@ class RtpAudio(
      * Rebinds the RTP socket if the remote SDP peer uses IPv6 and we currently hold IPv4 (or vice-versa).
      */
     fun prepareFor(remoteHost: String) {
-        if (running.get()) return
         val wantIpv6 = isIpv6(remoteHost)
-        if (socket != null && boundIpv6 == wantIpv6) return
-        runCatching { socket?.close() }
-        socket = createSocket(preferIpv6 = wantIpv6)
-        boundIpv6 = wantIpv6
-        Log.i(TAG, "Prepared RTP socket for ${if (wantIpv6) "IPv6" else "IPv4"} port=$port")
+        synchronized(stateLock) {
+            if (socket != null && boundIpv6 == wantIpv6) return
+            val wasRunning = running.get()
+            if (wasRunning) {
+                val rxt = rxThread
+                rxThread = null
+                runCatching { socket?.close() }
+                if (rxt != null && Thread.currentThread() !== rxt) {
+                    runCatching { rxt.join(350L) }
+                }
+            } else {
+                runCatching { socket?.close() }
+            }
+            socket = createSocket(preferIpv6 = wantIpv6)
+            boundIpv6 = wantIpv6
+            if (wasRunning && !permanentlyStopped) {
+                rxThread = Thread(::receiveLoop, "JioCall-RTP-RX").apply {
+                    priority = Thread.NORM_PRIORITY + 2
+                    start()
+                }
+            }
+            Log.i(TAG, "Prepared RTP socket for ${if (wantIpv6) "IPv6" else "IPv4"} port=$port (reboundRunning=$wasRunning)")
+        }
     }
 
     fun preferredLocalAddress(): String? = runCatching {
@@ -590,15 +607,24 @@ class RtpAudio(
     }
 
     private fun receiveLoop() {
-        val sock = socket ?: return
+        var activeSock = socket ?: return
         val buf = ByteArray(1500)
         val dp = DatagramPacket(buf, buf.size)
-        runCatching { sock.soTimeout = 250 }
+        runCatching { activeSock.soTimeout = 250 }
+        var pendingSsrc = -1L
+        var pendingAddr: InetAddress? = null
+        var pendingPort = 0
+        var pendingCount = 0
 
         while (running.get()) {
+            val currentSock = socket ?: break
+            if (currentSock !== activeSock) {
+                activeSock = currentSock
+                runCatching { activeSock.soTimeout = 250 }
+            }
             try {
                 dp.length = buf.size
-                sock.receive(dp)
+                activeSock.receive(dp)
                 val len = dp.length
                 if (len < 12) continue
 
@@ -607,12 +633,6 @@ class RtpAudio(
 
                 val rawPt = buf[1].toInt() and 0xFF
                 if (rawPt in 192..223) continue // RFC 5761 RTCP muxed packet; ignore before RTP latching
-
-                // Symmetric RTP latching for carrier/router NAT compatibility
-                if (dp.port > 0 && (dp.address != remoteAddr || dp.port != remotePort)) {
-                    remoteAddr = dp.address
-                    remotePort = dp.port
-                }
 
                 val hasExt = (buf[0].toInt() and 0x10) != 0
                 val csrcCount = buf[0].toInt() and 0x0F
@@ -635,6 +655,7 @@ class RtpAudio(
 
                 val pt = buf[1].toInt() and 0x7F
                 if (pt == dtmfPt) continue // RFC 2833 DTMF event packet; skip speech decode
+                val codec = rxPayloadMap[pt] ?: continue // Drop unknown/unnegotiated PT before latching or counting RX
 
                 val seq = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
                 val ts = ((buf[4].toLong() and 0xFF) shl 24) or
@@ -645,13 +666,48 @@ class RtpAudio(
                     ((buf[9].toLong() and 0xFF) shl 16) or
                     ((buf[10].toLong() and 0xFF) shl 8) or
                     (buf[11].toLong() and 0xFF)
-                if (lastRxSsrc != -1L && rxSsrc != lastRxSsrc) {
-                    Log.i(TAG, "Remote RTP SSRC changed ($lastRxSsrc -> $rxSsrc); resetting jitter buffer cleanly")
+
+                // Validate SSRC consistency before symmetric NAT endpoint re-latching.
+                val sameEndpoint = dp.address == remoteAddr && dp.port == remotePort
+                if (lastRxSsrc == -1L) {
+                    lastRxSsrc = rxSsrc
+                    pendingCount = 0
+                    if (dp.port > 0 && !sameEndpoint) {
+                        remoteAddr = dp.address
+                        remotePort = dp.port
+                    }
+                } else if (rxSsrc == lastRxSsrc) {
+                    pendingCount = 0
+                    if (dp.port > 0 && !sameEndpoint) {
+                        remoteAddr = dp.address
+                        remotePort = dp.port
+                    }
+                } else if (sameEndpoint) {
+                    Log.i(TAG, "Remote RTP SSRC changed on peer ($lastRxSsrc -> $rxSsrc); resetting jitter buffer")
+                    lastRxSsrc = rxSsrc
+                    pendingCount = 0
+                    jitterBuffer.reset()
+                } else {
+                    // Different endpoint AND unexpected SSRC: require 4 consecutive packets before switching.
+                    if (rxSsrc == pendingSsrc && dp.address == pendingAddr && dp.port == pendingPort) {
+                        pendingCount++
+                    } else {
+                        pendingSsrc = rxSsrc
+                        pendingAddr = dp.address
+                        pendingPort = dp.port
+                        pendingCount = 1
+                    }
+                    if (pendingCount < 4) continue
+                    Log.i(TAG, "Remote RTP source & SSRC confirmed ($lastRxSsrc -> $rxSsrc from ${dp.address}:${dp.port})")
+                    lastRxSsrc = rxSsrc
+                    pendingCount = 0
+                    if (dp.port > 0) {
+                        remoteAddr = dp.address
+                        remotePort = dp.port
+                    }
                     jitterBuffer.reset()
                 }
-                lastRxSsrc = rxSsrc
 
-                val codec = rxPayloadMap[pt] ?: txCodec
                 val rxCount = packetsRx.incrementAndGet()
                 if (rxCount == 1L || rxCount % 100L == 0L) {
                     Log.i(

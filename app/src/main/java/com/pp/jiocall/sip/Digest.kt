@@ -13,14 +13,20 @@ object Digest {
         val stale: Boolean = false,
     )
 
-    fun md5(text: String): String {
-        val digest = MessageDigest.getInstance("MD5").digest(text.toByteArray(Charsets.UTF_8))
+    private fun hashHex(text: String, jcaAlgorithm: String): String {
+        val digest = MessageDigest.getInstance(jcaAlgorithm).digest(text.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { String.format("%02x", it) }
     }
 
+    fun md5(text: String): String = hashHex(text, "MD5")
+
     /** Reads a `WWW-Authenticate` / `Proxy-Authenticate` value. */
     fun parseChallenge(header: String): Challenge? {
-        val text = header.trim().substringAfter("Digest", "").ifEmpty { return null }
+        val trimmed = header.trim()
+        if (!trimmed.startsWith("Digest", ignoreCase = true) ||
+            (trimmed.length > 6 && !trimmed[6].isWhitespace())
+        ) return null
+        val text = trimmed.substring(6).trim().ifEmpty { return null }
         val fields = mutableMapOf<String, String>()
         val regex = Regex("([a-zA-Z0-9_-]+)=(\"([^\"]*)\"|[^,\\s]+)")
         regex.findAll(text).forEach { match ->
@@ -48,17 +54,29 @@ object Digest {
         cnonce: String,
         nonceCount: Int,
     ): String {
-        val ha1 = md5("$username:${challenge.realm}:$password")
-        val ha2 = md5("$method:$uri")
+        val alg = challenge.algorithm.uppercase()
+        val (jcaAlg, headerAlg) = when (alg) {
+            "SHA-256" -> "SHA-256" to "SHA-256"
+            "SHA-256-SESS" -> "SHA-256" to "SHA-256-sess"
+            "MD5-SESS" -> "MD5" to "MD5-sess"
+            else -> "MD5" to "MD5"
+        }
+        val baseHa1 = hashHex("$username:${challenge.realm}:$password", jcaAlg)
+        val ha1 = if (alg.endsWith("-SESS")) {
+            hashHex("$baseHa1:${challenge.nonce}:$cnonce", jcaAlg)
+        } else {
+            baseHa1
+        }
+        val ha2 = hashHex("$method:$uri", jcaAlg)
         val qop = when {
             challenge.qop.any { it.equals("auth", true) } -> "auth"
             else -> null
         }
         val nc = String.format("%08x", nonceCount)
         val response = if (qop != null) {
-            md5("$ha1:${challenge.nonce}:$nc:$cnonce:$qop:$ha2")
+            hashHex("$ha1:${challenge.nonce}:$nc:$cnonce:$qop:$ha2", jcaAlg)
         } else {
-            md5("$ha1:${challenge.nonce}:$ha2")
+            hashHex("$ha1:${challenge.nonce}:$ha2", jcaAlg)
         }
         val parts = mutableListOf(
             "username=\"$username\"",
@@ -66,7 +84,7 @@ object Digest {
             "nonce=\"${challenge.nonce}\"",
             "uri=\"$uri\"",
             "response=\"$response\"",
-            "algorithm=MD5",
+            "algorithm=$headerAlg",
         )
         if (qop != null) {
             parts += "qop=$qop"

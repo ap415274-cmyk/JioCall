@@ -9,6 +9,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,6 +19,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 /**
  * Coordinates the Android communication audio session for a single call:
@@ -49,9 +51,6 @@ internal class CallAudioController(
     private var modeWatcher: AudioManager.OnModeChangedListener? = null
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private var micMuteReceiver: BroadcastReceiver? = null
-    private var previousMode: Int = AudioManager.MODE_NORMAL
-    private var previousVoiceVol: Int = -1
-    private var previousMusicVol: Int = -1
     @Volatile private var speakerPreferred: Boolean = false
     @Volatile private var sessionToken: Long = 0L
     @Volatile private var lostAudioFocus: Boolean = false
@@ -63,9 +62,11 @@ internal class CallAudioController(
     private val lastRecoveryNotifyMs = AtomicLong(0L)
 
     fun acquireSession(speakerOn: Boolean) {
-        sessionToken = activeSessionToken.incrementAndGet()
         speakerPreferred = speakerOn
-        val am = audioManager ?: return
+        val am = audioManager ?: run {
+            sessionToken = claimBaseline(mode = -1, voiceVol = -1, musicVol = -1)
+            return
+        }
 
         // 1. Wait for Foreground Service microphone capability (Android 14-17)
         CallService.awaitMicrophoneForeground(context, timeoutMs = 1200L)
@@ -73,25 +74,31 @@ internal class CallAudioController(
         // 2. Request exclusive VoIP audio focus so no media/other call hijacks mic
         requestAudioFocus(am, forceRefresh = false)
 
-        // 3. Ensure system microphone mute is explicitly cleared & call streams are audible (matches jf-landline)
+        // 3. Ensure system microphone mute is explicitly cleared & capture/boost streams without losing the process-wide pre-call baseline
         runCatching { am.isMicrophoneMute = false }
+        var claimed = false
         runCatching {
             val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
             val curVoice = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-            previousVoiceVol = curVoice
+            val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val targetMusic = (maxMusic * 0.85f).roundToInt().coerceIn(1, maxMusic.coerceAtLeast(1))
+            val curMode = am.mode
+            sessionToken = claimBaseline(mode = curMode, voiceVol = curVoice, musicVol = curMusic)
+            claimed = true
             if (maxVoice > 0 && curVoice < maxVoice) {
                 am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVoice, 0)
             }
-            val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            previousMusicVol = curMusic
-            if (maxMusic > 0 && curMusic < (maxMusic * 0.85f).toInt()) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+            if (maxMusic > 0 && curMusic < targetMusic) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
+            }
+        }.onFailure {
+            if (!claimed) {
+                sessionToken = claimBaseline(mode = -1, voiceVol = -1, musicVol = -1)
             }
         }
 
         // 4. Transition HAL into MODE_IN_COMMUNICATION and wait for confirmation (API 31+)
-        previousMode = am.mode
         enterCommunicationModeAndWait(am, timeoutMs = 600L)
 
         // 5. Apply initial output routing (Speaker / Bluetooth / Wired / Earpiece)
@@ -164,8 +171,9 @@ internal class CallAudioController(
             commDeviceListener = null
         }
 
-        // Only reset global AudioManager routing/mode if a newer call hasn't acquired an active session.
-        if (activeSessionToken.get() != sessionToken) {
+        // Only reset global AudioManager routing/mode/volumes if a newer call hasn't acquired an active session.
+        val baseline = consumeRestoreIfOwner(sessionToken)
+        if (baseline == null) {
             abandonAudioFocus(am)
             return
         }
@@ -184,20 +192,18 @@ internal class CallAudioController(
         }
 
         runCatching {
-            if (am.mode != AudioManager.MODE_RINGTONE) {
-                val targetMode = if (previousMode == AudioManager.MODE_RINGTONE) AudioManager.MODE_NORMAL else previousMode
+            if (am.mode != AudioManager.MODE_RINGTONE && baseline.mode >= 0) {
+                val targetMode = if (baseline.mode == AudioManager.MODE_RINGTONE) AudioManager.MODE_NORMAL else baseline.mode
                 am.mode = if (targetMode == AudioManager.MODE_IN_COMMUNICATION) AudioManager.MODE_NORMAL else targetMode
             }
         }
 
         runCatching {
-            if (previousVoiceVol >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, previousVoiceVol, 0)
-                previousVoiceVol = -1
+            if (baseline.voiceVol >= 0) {
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, baseline.voiceVol, 0)
             }
-            if (previousMusicVol >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, previousMusicVol, 0)
-                previousMusicVol = -1
+            if (baseline.musicVol >= 0) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, baseline.musicVol, 0)
             }
         }
 
@@ -220,7 +226,12 @@ internal class CallAudioController(
                 override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
                     if (released.get() || activeSessionToken.get() != sessionToken) return
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val silencedNow = configs?.any { it.isClientSilenced } == true
+                        val silencedNow = configs?.any { cfg ->
+                            cfg.isClientSilenced && (
+                                cfg.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION ||
+                                    cfg.clientAudioSource == MediaRecorder.AudioSource.MIC
+                                )
+                        } == true
                         if (silencedNow) {
                             if (!wasClientSilenced) {
                                 Log.w(TAG, "Recording silenced by system audio policy (concurrent call/mute)")
@@ -433,9 +444,50 @@ internal class CallAudioController(
         }
     }
 
+    internal data class AudioBaselineRestore(
+        val mode: Int,
+        val voiceVol: Int,
+        val musicVol: Int,
+    )
+
     companion object {
         private const val TAG = "CallAudioController"
         private val activeSessionToken = AtomicLong(0L)
+        private val baselineLock = Any()
+        private var savedOriginalMode: Int = -1
+        private var savedOriginalVoiceVol: Int = -1
+        private var savedOriginalMusicVol: Int = -1
+
+        /**
+         * Claims a monotonically increasing audio session token and captures the user's pre-call
+         * audio mode and stream volumes once across consecutive or overlapping controller instances.
+         */
+        internal fun claimBaseline(mode: Int, voiceVol: Int, musicVol: Int): Long =
+            synchronized(baselineLock) {
+                val token = activeSessionToken.incrementAndGet()
+                if (savedOriginalMode < 0 && mode >= 0) savedOriginalMode = mode
+                if (savedOriginalVoiceVol < 0 && voiceVol >= 0) savedOriginalVoiceVol = voiceVol
+                if (savedOriginalMusicVol < 0 && musicVol >= 0) savedOriginalMusicVol = musicVol
+                token
+            }
+
+        /**
+         * Returns the saved pre-call baseline and resets shared state only if [token] is still the
+         * newest active session owner; otherwise returns `null` so the active session keeps owning it.
+         */
+        internal fun consumeRestoreIfOwner(token: Long): AudioBaselineRestore? =
+            synchronized(baselineLock) {
+                if (activeSessionToken.get() != token) return null
+                val restore = AudioBaselineRestore(
+                    mode = savedOriginalMode,
+                    voiceVol = savedOriginalVoiceVol,
+                    musicVol = savedOriginalMusicVol,
+                )
+                savedOriginalMode = -1
+                savedOriginalVoiceVol = -1
+                savedOriginalMusicVol = -1
+                restore
+            }
 
         private val EXTERNAL_HEADSET_TYPES = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET,

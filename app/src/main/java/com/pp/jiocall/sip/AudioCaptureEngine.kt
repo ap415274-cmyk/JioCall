@@ -190,7 +190,6 @@ internal class AudioCaptureEngine(
         if (cb == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val am = context.getSystemService(AudioManager::class.java) ?: return
         runCatching { am.unregisterAudioRecordingCallback(cb) }
-        record?.hashCode()
     }
 
     /**
@@ -234,6 +233,11 @@ internal class AudioCaptureEngine(
             }
 
             if (isRemotePaused()) {
+                // Keep emitting silent frames during hold so NAT pinholes stay open.
+                consecutiveZeroFrames = 0
+                dcBlocker.reset()
+                txTrim.reset()
+                onEncodedFrame(silentFrame, true)
                 continue
             }
 
@@ -248,7 +252,8 @@ internal class AudioCaptureEngine(
             val rawPeak = AudioGain.peakAmplitude(captureBuf, readCount)
             if (rawPeak == 0) {
                 consecutiveZeroFrames++
-                if (allowZeroSwitch && !nonZeroSeen && consecutiveZeroFrames >= 45) {
+                // 150 frames (~3s at 20ms/frame) avoids dropping HW AEC when a user starts silent.
+                if (allowZeroSwitch && !nonZeroSeen && consecutiveZeroFrames >= 150) {
                     Log.w(
                         TAG,
                         "Detected $consecutiveZeroFrames dead-zero frames on ${sourceName(cand.audioSource)}@${cand.sampleRate}; trying next source",

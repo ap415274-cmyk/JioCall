@@ -104,7 +104,8 @@ class IncomingMediaSandboxTest {
                 answered.all { it in offeredPts },
             )
             assertTrue("the codec we run must be in the answer", plan.payloadType in answered)
-            assertTrue("the DTMF type must be in the answer", plan.dtmfPt in answered)
+            val dtmf = plan.dtmfPt
+            assertTrue("the DTMF type must be in the answer", dtmf != null && dtmf in answered)
         }
     }
 
@@ -160,7 +161,8 @@ class IncomingMediaSandboxTest {
     @Test
     fun unreadableOfferParsesToNothing() {
         assertNull(Sdp.parse("not sdp at all"))
-        assertNull(Sdp.parse("v=0\r\nm=audio 0 RTP/AVP 96\r\nc=IN IP4 1.2.3.4\r\n"))
+        assertNull(Sdp.parse("v=0\r\nm=audio -1 RTP/AVP 96\r\nc=IN IP4 1.2.3.4\r\n"))
+        assertNull(Sdp.parse("v=0\r\nm=video 9000 RTP/AVP 96\r\nc=IN IP4 1.2.3.4\r\n"))
         assertNull(Sdp.parse(""))
     }
 

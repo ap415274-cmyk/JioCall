@@ -42,6 +42,8 @@ class SipCall internal constructor(
     var startedAt: Long = 0L
     var endedAt: Long = 0L
     var error: String? = null
+    @Volatile
+    var declinedByUser: Boolean = false
 
     internal var localTag: String = randomTag(8)
     internal var remoteTag: String? = null
@@ -638,7 +640,8 @@ class SipAccount(
             "answering ${call.remoteNumber}: ${plan.codec.mime} pt=${plan.payloadType} " +
                 "octetAligned=${plan.octetAligned}, offer=${sdpOffer.length} bytes",
         )
-        synchronized(call) { call.pendingInvite = null }
+        // Retain call.pendingInvite until ACK arrives so retransmitted initial INVITEs
+        // can re-send 200 OK per RFC 3261 §17.2.1; ACK and teardown clear it.
         recordTerminatedInvite(call.callId, 487, "Call Already Answered", call.localTag)
         reply(invite, 200, "OK", call.localTag, body, "application/sdp")
         call.startedAt = System.currentTimeMillis()
@@ -665,11 +668,12 @@ class SipAccount(
             }
 
             !call.outgoing && !call.answered -> {
+                call.declinedByUser = true
                 val invite = synchronized(call) {
                     call.pendingInvite.also { call.pendingInvite = null }
                 }
-                recordTerminatedInvite(call.callId, 486, "Busy Here", call.localTag)
-                invite?.let { reply(it, 486, "Busy Here", call.localTag) }
+                recordTerminatedInvite(call.callId, 603, "Decline", call.localTag)
+                invite?.let { reply(it, 603, "Decline", call.localTag) }
                 endCall(call, "Declined")
             }
 
@@ -1167,6 +1171,7 @@ class SipAccount(
                 "UPDATE" -> onUpdate(message)
                 "ACK" -> calls[message.callId()]?.let { call ->
                     call.confirmed = true
+                    synchronized(call) { call.pendingInvite = null }
                     if (call.startedAt == 0L) call.startedAt = System.currentTimeMillis()
                     if (message.body.isNotBlank()) {
                         negotiateAndStart(call, message.body)
@@ -1354,7 +1359,7 @@ class SipAccount(
                     if (message.statusCode == 486 || message.statusCode == 600 || message.statusCode == 480) {
                         ToneGenerator.playBusyTone()
                     }
-                    endCall(call, "Call failed (${message.statusCode} ${message.reason})")
+                    endWithError(call, "Call failed (${message.statusCode} ${message.reason})")
                 }
                 }
             }
@@ -1579,11 +1584,11 @@ class SipAccount(
         if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
         val media = call.media ?: return
         call.activeCodec = plan.codec
-        call.supportsRfc2833 = plan.remote.dtmfPt != null
+        call.supportsRfc2833 = plan.dtmfPt != null
         val peerHeld = plan.remote.sendOnly || plan.remote.inactive
         media.prepareFor(plan.host)
-        media.setDtmfParams(if (call.supportsRfc2833) plan.dtmfPt else null, plan.dtmfRate)
-        if (call.onHold || plan.remote.inactive) {
+        media.setDtmfParams(plan.dtmfPt, plan.dtmfRate)
+        if (call.onHold || plan.remote.inactive || plan.port <= 0) {
             media.setMuted(true)
             media.setRemotePaused(true)
             media.pauseMedia()
@@ -2028,12 +2033,6 @@ class SipAccount(
         Transport.TLS -> "TLS"
     }
 
-    private fun transportParam(): String = when (account.transport) {
-        Transport.UDP -> "udp"
-        Transport.TCP -> "tcp"
-        Transport.TLS -> "tls"
-    }
-
     /** The Request-URI for a dialled number, with the account's transport. */
     private fun dialTarget(number: String): String {
         val domain = account.dialHost()
@@ -2054,8 +2053,6 @@ class SipAccount(
         val formattedHost = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
         return "<sip:$formattedHost:$port${transportSuffix()};lr>"
     }
-
-    private fun nextCseq(): Long = cseq.incrementAndGet()
 
     private fun applyDialPlan(number: String): String {
         val rawTrimmed = number.trim()
@@ -2103,11 +2100,12 @@ class SipAccount(
             .onFailure { Log.e("JioCall", "call update failed", it) }
     }
 
-    private fun endCall(call: SipCall, reason: String) {
+    private fun endCall(call: SipCall, reason: String, terminalState: CallState = CallState.ENDED) {
         ToneGenerator.stopRingback()
-        if (call.state == CallState.ENDED) return
-        Log.i("JioCall", "call ${call.remoteNumber} ended: $reason")
-        call.state = CallState.ENDED
+        if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
+        Log.i("JioCall", "call ${call.remoteNumber} ended ($terminalState): $reason")
+        synchronized(call) { call.pendingInvite = null }
+        call.state = terminalState
         call.endedAt = System.currentTimeMillis()
         val oldMedia = call.media
         call.media = null
@@ -2131,9 +2129,9 @@ class SipAccount(
     }
 
     private fun endWithError(call: SipCall, reason: String) {
-        call.state = CallState.FAILED
+        if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
         call.error = reason
-        endCall(call, reason)
+        endCall(call, reason, CallState.FAILED)
     }
 
     internal companion object {

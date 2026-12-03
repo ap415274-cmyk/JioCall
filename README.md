@@ -36,7 +36,7 @@
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.6-release.apk`](releases/JioCall-v1.6-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.7-release.apk`](releases/JioCall-v1.7-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -84,6 +84,12 @@
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dynamic-color [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), ongoing-call banner, proximity wake lock, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.7
+- **Call Forwarding (`302`) & Decline (`603`) Fixes**: Fixed PJSIP `302 Moved Temporarily` responses so the forwarding `Contact:` target URI is actually transmitted (via `Call.answer(302)` + `SipTxOption`), switched user call declines to `603 Decline`, and prevented declined calls from being logged as missed.
+- **Audio Volume & Multi-Session Reliability**: Preserved original pre-call volumes across overlapping/handoff sessions (`claimBaseline` / `consumeRestoreIfOwner`), capped in-call `STREAM_MUSIC` boost at ~85% instead of 100%, scoped `AudioRecordingCallback` to voice capture sources, and raised initial capture silence tolerance.
+- **SIP/SDP/RTP Protocol & Lock Safety**: Preserved `CallState.FAILED` on call errors, kept answered `INVITE`s for pre-`ACK` `200 OK` retransmission, fixed multi-account incoming call isolation, validated RTP SSRC & negotiated payload types before NAT latching, supported `m=audio 0` SDP and `SHA-256` / case-insensitive Digest, and narrowed `SipEngine.dial()` locking.
+- **UI Navigation, Settings & Manifest Hardening**: Fixed `BackHandler` precedence between the in-call keypad, route overlays, and call minimization; preserved unsaved Settings drafts and blocked blank Call Forwarding persistence; added startup `READ_CONTACTS` request; unexported `BootReceiver`.
 
 ### What's New in v1.6
 - **Concurrent SIM Call & Mute Recovery**: Automatically re-acquires `MODE_IN_COMMUNICATION`, audio focus, and PJSIP's Android sound device (`AudioRecordingCallback`, `ACTION_MICROPHONE_MUTE_CHANGED`, `OnModeChangedListener`) when returning from a SIM call or SIM-side mute.

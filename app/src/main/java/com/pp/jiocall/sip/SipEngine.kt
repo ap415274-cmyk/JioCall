@@ -2,7 +2,6 @@ package com.pp.jiocall.sip
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -158,61 +157,75 @@ class SipEngine(private val context: Context, private val store: Store) {
         }
     }
 
+    private val activeLock = lock
+    @Volatile private var dialingInProgress = false
+
     /** Dials from the given account, or the first usable one. */
-    fun dial(accountId: Long, number: String): String? = synchronized(lock) {
-        val account = accounts.firstOrNull { it.id == accountId && it.enabled }
-            ?: accounts.firstOrNull { it.enabled && it.isUsable() }
-            ?: return "Add an account first"
-        val agent = agents[account.id]
-            ?: return "${account.title()} is not registered"
+    fun dial(accountId: Long, number: String): String? {
+        val (agent, selectedSpeaker, contacts) = synchronized(activeLock) {
+            if (dialingInProgress) return "Dial already in progress"
+            val account = accounts.firstOrNull { it.id == accountId && it.enabled }
+                ?: accounts.firstOrNull { it.enabled && it.isUsable() }
+                ?: return "Add an account first"
+            val targetAgent = agents[account.id]
+                ?: return "${account.title()} is not registered"
 
-        // A call that failed while this dial was being prepared must not lock
-        // the dialer: drop the leftover and let the new call through.
-        terminalClearJob?.cancel()
-        terminalClearJob = null
-        val current = active
-        if (current != null) {
-            val done = current.state == CallState.ENDED || current.state == CallState.FAILED
-            val live = !done && agentFor(current)?.isLive(current.callId) == true
-            if (live) return "Hang up the current call first"
-            active = null
-            this.call.value = null
+            // A call that failed while this dial was being prepared must not lock
+            // the dialer: drop the leftover and let the new call through.
+            terminalClearJob?.cancel()
+            terminalClearJob = null
+            val current = active
+            if (current != null) {
+                val done = current.state == CallState.ENDED || current.state == CallState.FAILED
+                val live = !done && agentFor(current)?.isLive(current.callId) == true
+                if (live) return "Hang up the current call first"
+                active = null
+                this.call.value = null
+            }
+
+            dialingInProgress = true
+            speakerOn = settings.speakerphone
+            speaker.value = speakerOn
+            Triple(targetAgent, speakerOn, contactsProvider())
         }
 
-        speakerOn = settings.speakerphone
-        speaker.value = speakerOn
-        agent.setSpeaker(speakerOn)
-        val selectedSpeaker = speakerOn
-        val contacts = contactsProvider()
-        // Promote CallService to PHONE_CALL | MICROPHONE before INVITE/183 starts AudioRecord.
-        val preDialName = com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts) ?: number
-        CallService.showOngoing(context, preDialName.ifEmpty { "Call" }, "Dialing…", 0L, false, speakerOn)
+        try {
+            // Do contact lookup, FGS promotion, and socket setup outside lock so
+            // concurrent hangup / onIncoming / registration callbacks are never blocked.
+            agent.setSpeaker(selectedSpeaker)
+            val preDialName = com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts) ?: number
+            CallService.showOngoing(context, preDialName.ifEmpty { "Call" }, "Dialing…", 0L, false, selectedSpeaker)
 
-        val call = agent.dial(number) ?: run {
-            CallService.update(context, context.getString(com.pp.jiocall.R.string.app_name), "Ready")
-            return "Could not start the call"
+            val call = agent.dial(number) ?: run {
+                CallService.update(context, context.getString(com.pp.jiocall.R.string.app_name), "Ready")
+                return "Could not start the call"
+            }
+            if (call.remoteName.isBlank()) {
+                val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, contacts)
+                    ?: com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts)
+                if (resolved != null) call.remoteName = resolved
+            }
+            if (call.state == CallState.ENDED || call.state == CallState.FAILED) {
+                CallService.update(context, context.getString(com.pp.jiocall.R.string.app_name), "Ready")
+                return call.error ?: "Call failed"
+            }
+            synchronized(activeLock) {
+                active = call
+                quality.value = null
+                publish(call)
+            }
+            scope.launch(Dispatchers.IO) {
+                ToneGenerator.applyCommunicationRoute(context, selectedSpeaker)
+                updateProximityLock()
+            }
+            val callerName = call.remoteName.ifEmpty { call.remoteNumber.ifEmpty { "Call" } }
+            CallService.showOngoing(context, callerName, "Dialing…", 0L, call.muted, selectedSpeaker)
+            return null
+        } finally {
+            synchronized(activeLock) {
+                dialingInProgress = false
+            }
         }
-        if (call.remoteName.isBlank()) {
-            val resolved = com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, contacts)
-                ?: com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts)
-            if (resolved != null) call.remoteName = resolved
-        }
-        if (call.state == CallState.ENDED || call.state == CallState.FAILED) {
-            // It failed before we could take it over; report the reason instead
-            // of leaving a dead call or stuck ongoing notification.
-            CallService.update(context, context.getString(com.pp.jiocall.R.string.app_name), "Ready")
-            return call.error ?: "Call failed"
-        }
-        active = call
-        quality.value = null
-        publish(call)
-        scope.launch(Dispatchers.IO) {
-            ToneGenerator.applyCommunicationRoute(context, selectedSpeaker)
-            updateProximityLock()
-        }
-        val callerName = call.remoteName.ifEmpty { call.remoteNumber.ifEmpty { "Call" } }
-        CallService.showOngoing(context, callerName, "Dialing…", 0L, call.muted, speakerOn)
-        null
     }
 
     fun answer() {
@@ -309,6 +322,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         val isRingingIncoming = !call.outgoing && !call.answered
         val agent = agentFor(call)
         if (isRingingIncoming) {
+            call.declinedByUser = true
             locallyDeclinedCallIds.add(call.callId)
             active = null
             releaseProximityLock()
@@ -364,8 +378,9 @@ class SipEngine(private val context: Context, private val store: Store) {
     fun toggleHold(): Boolean = synchronized(lock) {
         val call = active ?: return false
         if (!call.answered) return false
+        val agent = agentFor(call) ?: return false
         val hold = !call.onHold
-        agentFor(call)?.setHold(call, hold)
+        agent.setHold(call, hold)
         hold
     }
 
@@ -481,7 +496,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         if (current != null) {
             val stale = current.state == CallState.ENDED ||
                 current.state == CallState.FAILED ||
-                !agent.isLive(current.callId)
+                agentFor(current)?.isLive(current.callId) != true
             if (!stale) {
                 val hasRoomForWaiting = settings.callWaiting && secondary == null
                 if (!hasRoomForWaiting) {
@@ -710,7 +725,7 @@ class SipEngine(private val context: Context, private val store: Store) {
                 name = name,
                 accountTitle = call.accountTitle,
                 outgoing = call.outgoing,
-                missed = !call.outgoing && call.startedAt == 0L && call.error != "Declined",
+                missed = !call.outgoing && call.startedAt == 0L && !call.declinedByUser && call.error != "Declined",
                 startedAt = if (call.startedAt > 0) call.startedAt else System.currentTimeMillis(),
                 durationSeconds = duration,
                 recordingPath = call.recordingPath,

@@ -440,15 +440,25 @@ class CallService : Service() {
                         val fallbackType = type and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE.inv()
                         if (fallbackType != 0 && fallbackType != type) {
                             Log.w("CallService", "MICROPHONE FGS blocked (${se.message}); promoting PHONE_CALL only")
-                            startForeground(targetId, notif, fallbackType)
-                            fallbackType
+                            try {
+                                startForeground(targetId, notif, fallbackType)
+                                fallbackType
+                            } catch (se2: SecurityException) {
+                                Log.w("CallService", "PHONE_CALL FGS fallback blocked: ${se2.message}")
+                                manager?.notify(targetId, notif)
+                                0
+                            }
                         } else {
-                            throw se
+                            Log.w("CallService", "FGS promotion blocked (${se.message})")
+                            manager?.notify(targetId, notif)
+                            0
                         }
                     }
-                    isForeground = true
-                    currentType = appliedType
-                    currentNotificationId = targetId
+                    if (appliedType != 0) {
+                        isForeground = true
+                        currentType = appliedType
+                        currentNotificationId = targetId
+                    }
                     setMicrophoneForegroundActive(
                         active = (appliedType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0,
                         settled = mode == MODE_ONGOING,

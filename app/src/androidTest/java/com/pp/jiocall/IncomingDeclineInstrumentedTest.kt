@@ -111,57 +111,21 @@ class IncomingDeclineInstrumentedTest {
             )
         }
 
-        // Save visual render of the incoming CallScreen UI for pixel inspection
-        composeRule.waitForIdle()
-        val appContext = ApplicationProvider.getApplicationContext<Context>()
-        val dir = appContext.getExternalFilesDir(null) ?: appContext.filesDir
-        val outFile = File(dir, "incoming_call_ui.png")
-        val bmp = runCatching { composeRule.onRoot().captureToImage().asAndroidBitmap() }
-            .getOrElse { InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() }
-        FileOutputStream(outFile).use { out ->
-            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
-        }
-        assertTrue("Expected screenshot file ${outFile.absolutePath}", outFile.exists() && outFile.length() > 0L)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                val resolver = appContext.contentResolver
-                resolver.delete(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
-                    arrayOf("jiocall_incoming_call_ui.png"),
-                )
-                val cv = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, "jiocall_incoming_call_ui.png")
-                    put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
-                if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
-                    }
-                    cv.clear()
-                    cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    resolver.update(uri, cv, null, null)
-                }
-            }
-        }
-
         // Stationary pocket tap must NOT accidentally decline or answer, and should surface slide hint.
-        composeRule.onNodeWithContentDescription("Decline").assertIsDisplayed().performTouchInput { click() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("Slide to decline").assertIsDisplayed().performTouchInput { click() }
         composeRule.onNodeWithText("Slide to decline").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Answer").assertIsDisplayed().performTouchInput { click() }
+        composeRule.onNodeWithContentDescription("Slide to answer").assertIsDisplayed().performTouchInput { click() }
         composeRule.onNodeWithText("Slide to answer").assertIsDisplayed()
         composeRule.waitForIdle()
         assertEquals("Stationary tap must not trigger decline", 0, primaryDeclines.get())
         assertEquals("Stationary tap must not trigger answer", 0, primaryAnswers.get())
 
         // Sliding outward/up triggers Decline and Answer immediately on release.
-        composeRule.onNodeWithContentDescription("Decline").performTouchInput {
+        composeRule.onNodeWithContentDescription("Slide to decline").performTouchInput {
             swipeUp(startY = centerY, endY = centerY - 240f, durationMillis = 120)
         }
-        composeRule.onNodeWithContentDescription("Answer").performTouchInput {
+        composeRule.onNodeWithContentDescription("Slide to answer").performTouchInput {
             swipeUp(startY = centerY, endY = centerY - 240f, durationMillis = 120)
         }
         composeRule.waitForIdle()
@@ -169,7 +133,7 @@ class IncomingDeclineInstrumentedTest {
         assertEquals("Slide should trigger primary answer once", 1, primaryAnswers.get())
 
         // Accessibility (TalkBack) click action on primary slide handle works too.
-        composeRule.onNodeWithContentDescription("Decline")
+        composeRule.onNodeWithContentDescription("Slide to decline")
             .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
         assertEquals("Expected primary accessibility click callback", 2, primaryDeclines.get())
@@ -185,7 +149,7 @@ class IncomingDeclineInstrumentedTest {
     }
 
     @Test
-    fun sipIncomingDeclineSendsClean486ClearsUiImmediatelyAndBlocksRetransmit() {
+    fun sipIncomingDeclineSendsClean603ClearsUiImmediatelyAndBlocksRetransmit() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val app = context.applicationContext as App
         val engine = app.engine
@@ -236,9 +200,9 @@ class IncomingDeclineInstrumentedTest {
                         }
                     }
                     registerLatch.countDown()
-                } else if (msg.startsWith("SIP/2.0 486 ")) {
+                } else if (msg.startsWith("SIP/2.0 603 ")) {
                     declineLatch.countDown()
-                    if (synchronized(receivedPackets) { receivedPackets.count { it.startsWith("SIP/2.0 486 ") } } >= 2) {
+                    if (synchronized(receivedPackets) { receivedPackets.count { it.startsWith("SIP/2.0 603 ") } } >= 2) {
                         retransmitDeclineLatch.countDown()
                     }
                 }
@@ -298,20 +262,20 @@ class IncomingDeclineInstrumentedTest {
                 nm.activeNotifications.any { it.id == 43 },
             )
 
-            // SIP peer must receive RFC-clean 486 Busy Here (no Record-Route / Contact).
-            assertTrue("Expected SIP/2.0 486 Busy Here over UDP", declineLatch.await(3, TimeUnit.SECONDS))
-            val pkt486 = synchronized(receivedPackets) { receivedPackets.first { it.startsWith("SIP/2.0 486 ") } }
-            assertFalse("486 must not contain Record-Route", pkt486.contains("Record-Route:", ignoreCase = true))
-            assertFalse("486 must not contain Contact", pkt486.contains("Contact:", ignoreCase = true))
+            // SIP peer must receive RFC-clean 603 Decline (no Record-Route / Contact).
+            assertTrue("Expected SIP/2.0 603 Decline over UDP", declineLatch.await(3, TimeUnit.SECONDS))
+            val pkt603 = synchronized(receivedPackets) { receivedPackets.first { it.startsWith("SIP/2.0 603 ") } }
+            assertFalse("603 must not contain Record-Route", pkt603.contains("Record-Route:", ignoreCase = true))
+            assertFalse("603 must not contain Contact", pkt603.contains("Contact:", ignoreCase = true))
 
             // Retransmitted INVITE for the already-declined Call-ID must NOT re-ring the UI!
             server.send(DatagramPacket(rawInvite, rawInvite.size, clientAddr!!, clientPort))
-            assertTrue("Retransmitted INVITE must be answered with cached 486", retransmitDeclineLatch.await(3, TimeUnit.SECONDS))
+            assertTrue("Retransmitted INVITE must be answered with cached 603", retransmitDeclineLatch.await(3, TimeUnit.SECONDS))
             Thread.sleep(150)
             assertNull("Retransmitted INVITE must never re-open incoming CallScreen", engine.call.value)
         } finally {
             rxStopped.set(true)
-            runCatching { engine.stopAll() }
+            runCatching { engine.apply(app.store.loadAccounts(), app.store.loadSettings()) }
             runCatching { server.close() }
             rxThread.join(1000)
         }

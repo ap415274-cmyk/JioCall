@@ -144,8 +144,8 @@ internal object UiIndexBuilder {
                 (prev.first.number.isNotEmpty() && prev.first.number == next.number) ||
                     PhoneUtils.matchTenDigits(prev.first.number, next.number)
                 )
-            if (sameNumber) {
-                prev!!.third.add(next)
+            if (prev != null && sameNumber) {
+                prev.third.add(next)
                 grouped[grouped.lastIndex] = Triple(prev.first, prev.second + 1, prev.third)
             } else {
                 grouped.add(Triple(next, 1, mutableListOf(next)))

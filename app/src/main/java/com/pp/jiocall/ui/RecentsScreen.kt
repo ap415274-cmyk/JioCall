@@ -70,7 +70,7 @@ data class GroupedCallLog(
     val history: List<CallLogEntry>,
 )
 
-private enum class RecentsFilter(val label: String) {
+internal enum class RecentsFilter(val label: String) {
     ALL("All"),
     MISSED("Missed"),
     RECORDED("Recorded"),
@@ -124,18 +124,22 @@ fun RecentsScreen(
     val missedCount = remember(sourceItems) { sourceItems.count { it.hasMissed } }
     val recordedCount = remember(sourceItems) { sourceItems.count { it.hasRecording } }
 
-    var displayedItems by remember(sourceItems) { mutableStateOf(sourceItems) }
-    LaunchedEffect(sourceItems, searchQuery, activeFilter) {
-        displayedItems = withContext(Dispatchers.Default) {
-            val q = searchQuery.trim().lowercase()
-            val byFilter = when (activeFilter) {
-                RecentsFilter.ALL -> sourceItems
-                RecentsFilter.MISSED -> sourceItems.filter { it.hasMissed }
-                RecentsFilter.RECORDED -> sourceItems.filter { it.hasRecording }
-            }
-            if (q.isEmpty()) byFilter else byFilter.filter { it.searchKeyLower.contains(q) }
+    val syncFiltered = remember(sourceItems, searchQuery, activeFilter) {
+        if (sourceItems.size <= 400 || (searchQuery.isBlank() && activeFilter == RecentsFilter.ALL)) {
+            filterRecentsItems(sourceItems, searchQuery, activeFilter)
+        } else {
+            null
         }
     }
+    var asyncFiltered by remember { mutableStateOf(filterRecentsItems(sourceItems, searchQuery, activeFilter)) }
+    LaunchedEffect(sourceItems, searchQuery, activeFilter) {
+        if (syncFiltered == null) {
+            asyncFiltered = withContext(Dispatchers.Default) {
+                filterRecentsItems(sourceItems, searchQuery, activeFilter)
+            }
+        }
+    }
+    val displayedItems = syncFiltered ?: asyncFiltered
 
     val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
 
@@ -504,4 +508,18 @@ fun RecentsScreen(
             )
         }
     }
+}
+
+internal fun filterRecentsItems(
+    sourceItems: List<RecentsItemUi>,
+    searchQuery: String,
+    filter: RecentsFilter,
+): List<RecentsItemUi> {
+    val q = searchQuery.trim().lowercase()
+    val byFilter = when (filter) {
+        RecentsFilter.ALL -> sourceItems
+        RecentsFilter.MISSED -> sourceItems.filter { it.hasMissed }
+        RecentsFilter.RECORDED -> sourceItems.filter { it.hasRecording }
+    }
+    return if (q.isEmpty()) byFilter else byFilter.filter { it.searchKeyLower.contains(q) }
 }

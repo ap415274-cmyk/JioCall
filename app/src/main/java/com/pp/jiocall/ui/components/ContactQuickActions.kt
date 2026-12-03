@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.widget.Toast
@@ -143,13 +146,38 @@ class RecordingPlaybackController(
         private set
     var availableRecordings by mutableStateOf<Set<String>>(emptySet())
         internal set
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var player: MediaPlayer? = null
+
+    private fun requestFocus() {
+        val am = audioManager ?: return
+        if (audioFocusRequest != null) return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            .build()
+        if (runCatching { am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED }.getOrDefault(false)) {
+            audioFocusRequest = req
+        }
+    }
+
+    private fun abandonFocus() {
+        val req = audioFocusRequest ?: return
+        audioFocusRequest = null
+        runCatching { audioManager?.abandonAudioFocusRequest(req) }
+    }
 
     fun stop() {
         runCatching { player?.stop() }
         runCatching { player?.release() }
         player = null
         playingPath = null
+        abandonFocus()
     }
 
     fun toggle(path: String) {
@@ -162,13 +190,25 @@ class RecordingPlaybackController(
             return
         }
         stop()
+        requestFocus()
         val created = runCatching {
             MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
                 setDataSource(path)
                 setOnPreparedListener { mp ->
-                    if (player === mp) {
+                    if (player === mp && !getHasActiveCall()) {
                         mp.start()
                     } else {
+                        if (player === mp) {
+                            playingPath = null
+                            player = null
+                        }
+                        abandonFocus()
                         runCatching { mp.release() }
                     }
                 }
@@ -176,6 +216,7 @@ class RecordingPlaybackController(
                     if (player === mp) {
                         playingPath = null
                         player = null
+                        abandonFocus()
                     }
                     runCatching { mp.release() }
                 }
@@ -183,6 +224,7 @@ class RecordingPlaybackController(
                     if (player === mp) {
                         playingPath = null
                         player = null
+                        abandonFocus()
                     }
                     runCatching { mp.release() }
                     true
@@ -190,6 +232,7 @@ class RecordingPlaybackController(
                 prepareAsync()
             }
         }.onFailure {
+            abandonFocus()
             Toast.makeText(context, "Cannot play recording", Toast.LENGTH_SHORT).show()
         }.getOrNull()
         if (created != null) {
@@ -415,7 +458,7 @@ private fun ActionPill(
         ) {
             Icon(
                 painter = painterResource(iconRes),
-                contentDescription = label,
+                contentDescription = null,
                 tint = iconTint,
                 modifier = Modifier.size(20.dp),
             )

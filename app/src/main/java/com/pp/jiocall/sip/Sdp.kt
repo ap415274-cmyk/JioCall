@@ -77,7 +77,7 @@ object Sdp {
         builder.append("m=audio $port RTP/AVP $types\r\n")
         builder.append("c=IN $family $address\r\n")
         builder.append("b=TIAS:23850\r\n")
-        builder.append("a=rtcp:${port + 1} IN $family $address\r\n")
+        builder.append("a=rtcp:$port IN $family $address\r\n")
         builder.append("a=sendrecv\r\n")
         for (codec in codecs) {
             builder.append("a=rtpmap:${codec.pt} ${codec.mime}/${codec.clockRate}\r\n")
@@ -115,16 +115,17 @@ object Sdp {
         val parsed = parse(remoteOffer) ?: return null
         val offeredPts = parsed.payloads.toSet()
         val hasRemoteDtmf = parsed.dtmfPts.isNotEmpty() || parsed.dtmfPt != null
-        val dtmfPt = if (hasRemoteDtmf && plan.dtmfPt in offeredPts) plan.dtmfPt else null
+        val dtmfPt = plan.dtmfPt?.takeIf { hasRemoteDtmf && it in offeredPts }
         // An answer may only list a format the offer listed.
         if (plan.payloadType !in offeredPts) return null
 
         val ptList = mutableListOf(plan.payloadType)
         if (dtmfPt != null && dtmfPt != plan.payloadType) ptList.add(dtmfPt)
 
-        // RFC 3264 §6.1: the answer's direction mirrors the offer's.
+        // RFC 3264 §6.1: m=audio 0 disables the stream and answers with port 0 + inactive.
+        val answerPort = if (parsed.port == 0) 0 else port
         val direction = when {
-            parsed.inactive -> "inactive"
+            parsed.port == 0 || parsed.inactive -> "inactive"
             parsed.sendOnly -> "recvonly"
             parsed.recvOnly -> "sendonly"
             else -> "sendrecv"
@@ -140,10 +141,12 @@ object Sdp {
         builder.append("b=AS:41\r\n")
         builder.append("t=0 0\r\n")
         builder.append("a=X-nat:0\r\n")
-        builder.append("m=audio $port RTP/AVP $types\r\n")
+        builder.append("m=audio $answerPort RTP/AVP $types\r\n")
         builder.append("c=IN $family $address\r\n")
         builder.append("b=TIAS:23850\r\n")
-        builder.append("a=rtcp:${port + 1} IN $family $address\r\n")
+        if (answerPort > 0) {
+            builder.append("a=rtcp:$answerPort IN $family $address\r\n")
+        }
         builder.append("a=$direction\r\n")
         builder.append("a=rtpmap:${plan.payloadType} ${plan.codec.mime}/${plan.codec.clockRate}\r\n")
         if (plan.codec.isAmr) {
@@ -296,7 +299,8 @@ object Sdp {
                 }
             }
         }
-        if (mediaPort <= 0) return null
+        if (mediaPort < 0) return null
+        if (mediaPort == 0) inactive = true
         if (address.isEmpty()) address = connectionAddress
         if (address.isEmpty()) return null
         // Static payload types need no rtpmap.

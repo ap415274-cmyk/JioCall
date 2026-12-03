@@ -276,7 +276,7 @@ internal class AudioPlaybackEngine(
                     writtenFrames = primedFrames
                     totalHeadFrames = 0L
                     lastRawHead = 0L
-                    if (track == null) Thread.sleep(20L)
+                    if (track == null && !sleepQuietly(20L)) break
                 }
             }
 
@@ -308,7 +308,7 @@ internal class AudioPlaybackEngine(
             offset += n
             if (offset < len) {
                 if (++retries > 3) break
-                Thread.sleep(4L)
+                if (!sleepQuietly(4L)) break
             }
         }
         return offset
@@ -324,6 +324,16 @@ internal class AudioPlaybackEngine(
             Codec.PCMU -> G711Codec.decodeUlaw(pkt.frame, 0, pkt.frame.size)
         }
     }.getOrNull()
+
+    private fun sleepQuietly(ms: Long): Boolean {
+        return try {
+            Thread.sleep(ms)
+            true
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
 
     private fun releaseTrack() {
         val t = audioTrack

@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -122,8 +123,8 @@ fun CallScreen(
     photoUri: String? = null,
     qualityFlow: StateFlow<CallQuality?>? = null,
 ) {
-    var showKeypad by remember { mutableStateOf(false) }
-    var dtmfDigits by remember { mutableStateOf("") }
+    var showKeypad by rememberSaveable(call.callId) { mutableStateOf(false) }
+    var dtmfDigits by rememberSaveable(call.callId) { mutableStateOf("") }
     var ringerSilenced by remember(call.callId) { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current

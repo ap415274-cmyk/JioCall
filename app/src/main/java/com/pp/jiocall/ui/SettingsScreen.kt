@@ -70,8 +70,29 @@ fun SettingsScreen(
     var dialPlan by rememberSaveable { mutableStateOf(settings.customDialPlan) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(settings.darkMode) {
+    // Re-sync draft text fields only when their persisted settings values actually change
+    // so flipping an immediately-saved toggle does not wipe unsaved typing in another field.
+    LaunchedEffect(settings.audioCodecs) {
+        codecs = settings.audioCodecs
+    }
+    LaunchedEffect(settings.forwardingNumber) {
+        forwardingNumber = settings.forwardingNumber
+    }
+    LaunchedEffect(settings.customDialPlan) {
+        dialPlan = settings.customDialPlan
+    }
+    LaunchedEffect(settings) {
+        speakerphone = settings.speakerphone
+        echo = settings.echoCancellation
+        ringtone = settings.ringtone
+        autoRefresh = settings.autoRefreshRouter
+        background = settings.backgroundService
+        bootStart = settings.bootStart
+        autoRecord = settings.autoRecord
         darkMode = settings.darkMode
+        dnd = settings.dnd
+        callWaiting = settings.callWaiting
+        forwarding = settings.forwarding
     }
 
     fun buildSettings(
@@ -87,22 +108,25 @@ fun SettingsScreen(
         isCallWaiting: Boolean = callWaiting,
         isForwarding: Boolean = forwarding,
         commitDrafts: Boolean = false,
-    ): AppSettings = AppSettings(
-        audioCodecs = if (commitDrafts) codecs else settings.audioCodecs,
-        speakerphone = speaker,
-        echoCancellation = echoCancel,
-        ringtone = playRingtone,
-        autoRefreshRouter = refreshRouter,
-        backgroundService = bgService,
-        bootStart = startOnBoot,
-        autoRecord = recordCalls,
-        darkMode = isDarkMode,
-        dnd = isDnd,
-        callWaiting = isCallWaiting,
-        forwarding = isForwarding,
-        forwardingNumber = if (commitDrafts) forwardingNumber.trim() else settings.forwardingNumber,
-        customDialPlan = if (commitDrafts) dialPlan else settings.customDialPlan,
-    )
+    ): AppSettings {
+        val resolvedForwardingNumber = if (commitDrafts) forwardingNumber.trim() else settings.forwardingNumber.trim()
+        return AppSettings(
+            audioCodecs = if (commitDrafts) codecs else settings.audioCodecs,
+            speakerphone = speaker,
+            echoCancellation = echoCancel,
+            ringtone = playRingtone,
+            autoRefreshRouter = refreshRouter,
+            backgroundService = bgService,
+            bootStart = startOnBoot,
+            autoRecord = recordCalls,
+            darkMode = isDarkMode,
+            dnd = isDnd,
+            callWaiting = isCallWaiting,
+            forwarding = isForwarding && resolvedForwardingNumber.isNotBlank(),
+            forwardingNumber = resolvedForwardingNumber,
+            customDialPlan = if (commitDrafts) dialPlan else settings.customDialPlan,
+        )
+    }
 
     Surface(
         modifier = Modifier.fillMaxSize(),

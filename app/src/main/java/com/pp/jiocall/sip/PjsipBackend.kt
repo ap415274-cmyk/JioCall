@@ -36,6 +36,8 @@ import org.pjsip.pjsua2.OnCallStateParam
 import org.pjsip.pjsua2.OnIncomingCallParam
 import org.pjsip.pjsua2.OnRegStateParam
 import org.pjsip.pjsua2.SipHeader
+import org.pjsip.pjsua2.SipHeaderVector
+import org.pjsip.pjsua2.SipTxOption
 import org.pjsip.pjsua2.TransportConfig
 import org.pjsip.pjsua2.pjmedia_type
 import org.pjsip.pjsua2.pjsip_inv_state
@@ -503,7 +505,9 @@ internal class PjsipAccountSession(
                 }
             }
         }
-        publishReg(RegState.UNREGISTERED, null, 0)
+        if (unregister || !account.enabled) {
+            publishReg(if (account.enabled) RegState.UNREGISTERED else RegState.DISABLED, null, 0)
+        }
     }
 
     fun isLive(callId: String): Boolean = calls.containsKey(callId)
@@ -877,11 +881,6 @@ internal class PjsipAccountSession(
     }
 
     private inner class InnerAccount : PjAccount() {
-        @Suppress("OVERRIDE_DEPRECATION")
-        protected override fun finalize() {
-            PjsipRuntime.withEndpoint { runCatching { delete() } }
-        }
-
         override fun onRegState(prm: OnRegStateParam?) {
             val code = prm?.code ?: 0
             val reason = prm?.reason
@@ -930,10 +929,16 @@ internal class PjsipAccountSession(
                         val formatted = applyDialPlan(fwdRaw).ifEmpty { fwdRaw }
                         "<sip:$formatted@${account.host().ifEmpty { account.signallingTarget().first }}${transportSuffix(account.transport)}>"
                     }
-                    handle.hangup(
+                    val fwdHdr = SipHeader().apply { hName = "Contact"; hValue = fwdTarget }
+                    val fwdTx = SipTxOption().apply {
+                        contactUri = fwdTarget
+                        headers = SipHeaderVector(arrayOf(fwdHdr))
+                    }
+                    handle.answer(
                         CallOpParam(true).apply {
                             statusCode = pjsip_status_code.PJSIP_SC_MOVED_TEMPORARILY
-                            txOption.headers.add(SipHeader().apply { hName = "Contact"; hValue = fwdTarget })
+                            reason = "Moved Temporarily"
+                            txOption = fwdTx
                         },
                     )
                     scope.launch { delay(400L); PjsipRuntime.withEndpoint { runCatching { handle.delete() } } }
@@ -1069,11 +1074,6 @@ internal class PjsipAccountSession(
             callId ?: -1,
         ) {
             this.sipCall = sipCall
-        }
-
-        @Suppress("OVERRIDE_DEPRECATION")
-        protected override fun finalize() {
-            PjsipRuntime.withEndpoint { runCatching { delete() } }
         }
 
         override fun onCallSdpCreated(prm: OnCallSdpCreatedParam?) {
@@ -1508,10 +1508,13 @@ internal class PjsipAccountSession(
         }
 
         fun hangupInternal(decline: Boolean, reason: String) {
+            if (decline) {
+                sipCall.declinedByUser = true
+            }
             PjsipRuntime.withEndpoint {
                 runCatching {
                     val prm = CallOpParam(true).apply {
-                        if (decline) statusCode = pjsip_status_code.PJSIP_SC_BUSY_HERE
+                        if (decline) statusCode = pjsip_status_code.PJSIP_SC_DECLINE
                     }
                     hangup(prm)
                 }

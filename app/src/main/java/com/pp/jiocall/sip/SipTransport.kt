@@ -50,6 +50,7 @@ internal class SipTransport(
     private val closed = AtomicBoolean(false)
     private var remoteAddress: InetAddress? = null
     private val outbox = java.util.concurrent.LinkedBlockingQueue<String>()
+    @Volatile private var txThread: Thread? = null
 
     fun isClosed(): Boolean = closed.get()
 
@@ -106,7 +107,7 @@ internal class SipTransport(
         // Writes happen on their own thread: calling code runs on the UI thread,
         // and Android throws NetworkOnMainThreadException for a socket write
         // there (that used to kill every call the moment it was dialled).
-        startDaemon("sip-tx") { writeLoop() }
+        txThread = startDaemon("sip-tx") { writeLoop() }
     }
 
     /** Queues a message; the sip-tx thread owns every write. Never blocks. */
@@ -126,6 +127,9 @@ internal class SipTransport(
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         outbox.clear()
+        outbox.offer("") // Wake writeLoop if parked in outbox.take()
+        txThread?.interrupt()
+        txThread = null
         runCatching { datagram?.close() }
         runCatching { stream?.close() }
         datagram = null
@@ -135,8 +139,12 @@ internal class SipTransport(
 
     private fun writeLoop() {
         while (!closed.get()) {
-            val text = runCatching { outbox.take() }.getOrNull() ?: continue
-            if (closed.get()) return
+            val text = try {
+                outbox.take()
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (closed.get() || text.isEmpty()) return
             if (text.isNotBlank()) {
                 if (debugLogging) Log.d(TAG, ">>> " + text.take(2_000))
                 SipLogBuffer.log(SipDirection.TX, transport.name, "$host:$port", text)
@@ -181,8 +189,7 @@ internal class SipTransport(
             val read = runCatching { socket.receive(packet) }
             if (read.isFailure) break
             lastRxMs = elapsedOrWallMs()
-            val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
-            deliver(text)
+            deliverFramedBytes(packet.data, packet.length, requireContentLength = false)
         }
         if (!closed.get()) onClosed("connection closed")
     }
@@ -199,32 +206,10 @@ internal class SipTransport(
             lastRxMs = elapsedOrWallMs()
             pending.write(buffer, 0, read)
             val rawData = pending.toByteArray()
-            var cursor = 0
-            while (cursor < rawData.size) {
-                while (cursor < rawData.size &&
-                    (rawData[cursor] == '\r'.code.toByte() || rawData[cursor] == '\n'.code.toByte())
-                ) {
-                    cursor++
-                }
-                if (cursor >= rawData.size) break
-                val headerEnd = SipMessage.headerEnd(rawData, cursor)
-                if (headerEnd < 0) break
-                val head = String(rawData, cursor, headerEnd - cursor, Charsets.ISO_8859_1)
-                val length = contentLength(head)
-                val totalEnd = headerEnd + 4 + length
-                if (rawData.size < totalEnd) break
-                val body = String(rawData, headerEnd + 4, length, Charsets.UTF_8)
-                cursor = totalEnd
-                if (debugLogging) {
-                    Log.d(TAG, "<<< " + head.take(1_500) + if (body.isNotEmpty()) "\n\n" + body.take(1_000) else "")
-                }
-                val fullPacket = if (body.isNotEmpty()) "$head\r\n\r\n$body" else head
-                SipLogBuffer.log(SipDirection.RX, transport.name, "$host:$port", fullPacket)
-                SipMessage.parse(head, body)?.let { message -> runCatching { onMessage(message) } }
-            }
+            val consumed = deliverFramedBytes(rawData, rawData.size, requireContentLength = true)
             pending.reset()
-            if (cursor < rawData.size) {
-                pending.write(rawData, cursor, rawData.size - cursor)
+            if (consumed < rawData.size) {
+                pending.write(rawData, consumed, rawData.size - consumed)
             }
         }
         if (!closed.get()) {
@@ -234,25 +219,45 @@ internal class SipTransport(
         }
     }
 
-    private fun deliver(text: String) {
-        val trim = text.trimStart('\r', '\n', ' ')
-        if (trim.isEmpty()) return
-        val headerEnd = trim.indexOf("\r\n\r\n")
-        val head: String
-        val body: String
-        if (headerEnd < 0) {
-            head = trim
-            body = ""
-        } else {
-            head = trim.substring(0, headerEnd)
-            body = trim.substring(headerEnd + 4)
+    /**
+     * Parses one or more SIP messages from [rawData] up to [size] using header boundaries
+     * and `Content-Length` (handles batched UDP datagrams and bodies containing `\r\n\r\n`).
+     * Returns the number of consumed bytes.
+     */
+    internal fun deliverFramedBytes(rawData: ByteArray, size: Int, requireContentLength: Boolean): Int {
+        var cursor = 0
+        while (cursor < size) {
+            while (cursor < size &&
+                (rawData[cursor] == '\r'.code.toByte() || rawData[cursor] == '\n'.code.toByte() || rawData[cursor] == ' '.code.toByte())
+            ) {
+                cursor++
+            }
+            if (cursor >= size) break
+            val headerEnd = SipMessage.headerEnd(rawData, cursor).takeIf { it in cursor until size } ?: -1
+            if (headerEnd < 0) {
+                if (requireContentLength) break
+                val head = String(rawData, cursor, size - cursor, Charsets.ISO_8859_1)
+                cursor = size
+                if (debugLogging) Log.d(TAG, "<<< " + head.take(1_500))
+                SipLogBuffer.log(SipDirection.RX, transport.name, "$host:$port", head)
+                SipMessage.parse(head, "")?.let { message -> runCatching { onMessage(message) } }
+                break
+            }
+            val head = String(rawData, cursor, headerEnd - cursor, Charsets.ISO_8859_1)
+            val declaredLen = contentLength(head)
+            val availableBody = size - (headerEnd + 4)
+            if (requireContentLength && availableBody < declaredLen) break
+            val length = declaredLen.coerceAtMost(availableBody.coerceAtLeast(0))
+            val body = String(rawData, headerEnd + 4, length, Charsets.UTF_8)
+            cursor = headerEnd + 4 + length
+            if (debugLogging) {
+                Log.d(TAG, "<<< " + head.take(1_500) + if (body.isNotEmpty()) "\n\n" + body.take(1_000) else "")
+            }
+            val fullPacket = if (body.isNotEmpty()) "$head\r\n\r\n$body" else head
+            SipLogBuffer.log(SipDirection.RX, transport.name, "$host:$port", fullPacket)
+            SipMessage.parse(head, body)?.let { message -> runCatching { onMessage(message) } }
         }
-        if (debugLogging) Log.d(TAG, "<<< " + head.take(1_500))
-        val fullPacket = if (body.isNotEmpty()) "$head\r\n\r\n$body" else head
-        SipLogBuffer.log(SipDirection.RX, transport.name, "$host:$port", fullPacket)
-        SipMessage.parse(head, body)?.let { message ->
-            runCatching { onMessage(message) }
-        }
+        return cursor
     }
 
     private fun contentLength(head: String): Int =
@@ -265,11 +270,10 @@ internal class SipTransport(
         return (first and 0xFE) == 0xFC
     }
 
-    private fun startDaemon(name: String, body: () -> Unit) {
+    private fun startDaemon(name: String, body: () -> Unit): Thread =
         Thread({
             runCatching { body() }
         }, name).apply { isDaemon = true; start() }
-    }
 
     private companion object {
         const val TAG = "JioCallSip"

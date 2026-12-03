@@ -35,20 +35,37 @@ import com.pp.jiocall.data.ContactItem
 import com.pp.jiocall.data.GooglePhoneColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Thread-safe memory cache storing ready-to-draw [ImageBitmap] avatars and known missing URIs
- * so scrolling 60/120fps LazyColumns never allocates wrapper objects or repeats ContentResolver queries.
+ * Thread-safe memory cache storing ready-to-draw [ImageBitmap] avatars and temporary cooldown
+ * timestamps for failed URIs so newly added/edited photos retry cleanly after a short delay.
  */
 private object AvatarCache {
+    private const val FAILED_RETRY_COOLDOWN_MS = 15_000L
     private val maxMemory = (Runtime.getRuntime().maxMemory() / 1024).toInt()
     private val cacheSize = (maxMemory / 10).coerceIn(4 * 1024, 32 * 1024)
     val cache = object : LruCache<String, ImageBitmap>(cacheSize) {
         override fun sizeOf(key: String, image: ImageBitmap): Int =
             (image.width * image.height * 2) / 1024
     }
-    val failedUris: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val failedAtMs = ConcurrentHashMap<String, Long>()
+
+    fun isInFailureCooldown(uri: String): Boolean {
+        val failedAt = failedAtMs[uri] ?: return false
+        if (System.currentTimeMillis() - failedAt < FAILED_RETRY_COOLDOWN_MS) return true
+        failedAtMs.remove(uri, failedAt)
+        return false
+    }
+
+    fun markFailed(uri: String) {
+        if (failedAtMs.size >= 512) failedAtMs.clear()
+        failedAtMs[uri] = System.currentTimeMillis()
+    }
+
+    fun clearFailed(uri: String) {
+        failedAtMs.remove(uri)
+    }
 }
 
 /**
@@ -95,7 +112,7 @@ fun ContactAvatar(
     val context = LocalContext.current
     val uriKey = photoUri?.takeIf { it.isNotBlank() }
     val cachedBitmap = if (uriKey != null) AvatarCache.cache.get(uriKey) else null
-    val alreadyFailed = uriKey != null && uriKey in AvatarCache.failedUris
+    val alreadyFailed = uriKey != null && AvatarCache.isInFailureCooldown(uriKey)
 
     val bitmapState = if (uriKey != null && cachedBitmap == null && !alreadyFailed) {
         produceState<ImageBitmap?>(initialValue = null, uriKey) {
@@ -103,9 +120,10 @@ fun ContactAvatar(
                 decodeThumbnail(context, uriKey)
             }
             if (decoded != null) {
+                AvatarCache.clearFailed(uriKey)
                 AvatarCache.cache.put(uriKey, decoded)
             } else {
-                if (AvatarCache.failedUris.size < 512) AvatarCache.failedUris.add(uriKey)
+                AvatarCache.markFailed(uriKey)
             }
             value = decoded
         }

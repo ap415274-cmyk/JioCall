@@ -122,10 +122,15 @@ class MainActivity : ComponentActivity() {
                 val context = LocalContext.current
                 val permissions = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),
-                ) { }
+                ) { grants ->
+                    if (grants[Manifest.permission.READ_CONTACTS] == true) {
+                        (context.applicationContext as? App)?.importContactsIfNeeded()
+                    }
+                }
                 LaunchedEffect(Unit) {
                     val wanted = buildList {
                         add(Manifest.permission.RECORD_AUDIO)
+                        add(Manifest.permission.READ_CONTACTS)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             add(Manifest.permission.POST_NOTIFICATIONS)
                         }
@@ -229,7 +234,11 @@ private fun MainContent(
                     "settings" -> Route.Settings
                     "diagnostics" -> Route.Diagnostics
                     "editor" -> runCatching {
-                        Route.Editor(Account.fromJson(org.json.JSONObject(saved[1])), saved[2].toBoolean())
+                        if (saved.size >= 3) {
+                            Route.Editor(Account.fromJson(org.json.JSONObject(saved[1])), saved[2].toBoolean())
+                        } else {
+                            null
+                        }
                     }.getOrNull()
                     else -> null
                 }
@@ -641,6 +650,24 @@ private fun MainContent(
 
         val currentCall = call
 
+        // Register call BackHandler before CallScreen so CallScreen's inner keypad BackHandler
+        // wins when open, and gate on route == null so open overlays dismiss before call actions.
+        BackHandler(enabled = currentCall != null && route == null) {
+            val current = currentCall ?: return@BackHandler
+            if (current.finished) {
+                viewModel.dismissCall()
+                isCallMinimized = false
+            } else if (!current.outgoing && current.state == com.pp.jiocall.sip.CallState.RINGING) {
+                // Do not hide an unanswered ringing call into the floating bar; silence & move task back instead.
+                viewModel.silenceRinger()
+                (callContext as? Activity)?.moveTaskToBack(true)
+            } else if (!isCallMinimized) {
+                isCallMinimized = true
+            } else {
+                (callContext as? Activity)?.moveTaskToBack(true)
+            }
+        }
+
         // 3. True Edge-to-Edge Full-Screen CallScreen with silky spring expand
         AnimatedVisibility(
             visible = currentCall != null && !isCallMinimized,
@@ -692,22 +719,6 @@ private fun MainContent(
             route = Route.Accounts
         } else {
             route = null
-        }
-    }
-
-    BackHandler(enabled = call != null) {
-        val current = call ?: return@BackHandler
-        if (current.finished) {
-            viewModel.dismissCall()
-            isCallMinimized = false
-        } else if (!current.outgoing && current.state == com.pp.jiocall.sip.CallState.RINGING) {
-            // Do not hide an unanswered ringing call into the floating bar; silence & move task back instead.
-            viewModel.silenceRinger()
-            (callContext as? Activity)?.moveTaskToBack(true)
-        } else if (!isCallMinimized) {
-            isCallMinimized = true
-        } else {
-            (callContext as? Activity)?.moveTaskToBack(true)
         }
     }
 }

@@ -211,24 +211,22 @@ fun ContactsScreen(
     }
     val allRows = precomputedRows ?: fallbackRows
 
-    var filteredRows by remember(allRows) { mutableStateOf(allRows) }
+    val syncFiltered = remember(allRows, searchQuery) {
+        if (allRows.size <= 400 || searchQuery.isBlank()) {
+            filterContactRows(allRows, searchQuery)
+        } else {
+            null
+        }
+    }
+    var asyncFiltered by remember { mutableStateOf(filterContactRows(allRows, searchQuery)) }
     LaunchedEffect(allRows, searchQuery) {
-        filteredRows = withContext(Dispatchers.Default) {
-            val q = searchQuery.trim().lowercase()
-            if (q.isEmpty()) {
-                allRows
-            } else {
-                val matching = allRows.filter { it.searchKeyLower.contains(q) || it.contact.matches(q) }
-                // Recompute first-in-group flag on search subset without expensive allocations
-                var lastInit = ""
-                matching.map { row ->
-                    val first = row.initial != lastInit
-                    lastInit = row.initial
-                    if (row.isFirstOfGroup == first) row else row.copy(isFirstOfGroup = first)
-                }
+        if (syncFiltered == null) {
+            asyncFiltered = withContext(Dispatchers.Default) {
+                filterContactRows(allRows, searchQuery)
             }
         }
     }
+    val filteredRows = syncFiltered ?: asyncFiltered
 
     val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
 
@@ -532,5 +530,20 @@ fun ContactsScreen(
                 onDismiss = { historyRow = null },
             )
         }
+    }
+}
+
+internal fun filterContactRows(
+    allRows: List<ContactRowUi>,
+    searchQuery: String,
+): List<ContactRowUi> {
+    val q = searchQuery.trim().lowercase()
+    if (q.isEmpty()) return allRows
+    val matching = allRows.filter { it.searchKeyLower.contains(q) || it.contact.matches(q) }
+    var lastInit = ""
+    return matching.map { row ->
+        val first = row.initial != lastInit
+        lastInit = row.initial
+        if (row.isFirstOfGroup == first) row else row.copy(isFirstOfGroup = first)
     }
 }

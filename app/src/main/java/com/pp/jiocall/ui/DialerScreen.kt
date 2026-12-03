@@ -157,7 +157,7 @@ fun DialerScreen(
     // large phonebooks (>150 contacts) keep background computation cleanly off the UI thread.
     val syncMatches = remember(number, contacts, isDark, contactLookup) {
         when {
-            number.isEmpty() && contactLookup != null ->
+            number.isEmpty() && contactLookup != null && contactLookup.contacts === contacts ->
                 if (isDark) contactLookup.precomputedMatchesDark else contactLookup.precomputedMatchesLight
             contacts.size <= 150 -> SmartDial.search(contacts, number, isDark)
             else -> null
@@ -770,10 +770,9 @@ fun DialerScreen(
                             enabled = canPressCall,
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (number.isBlank() && lastNumber.isNotBlank()) {
-                                    number = lastNumber
-                                } else {
-                                    if (onDial(number, selectedAccount?.id) == null) {
+                                val target = number.ifBlank { lastNumber }
+                                if (target.isNotBlank()) {
+                                    if (onDial(target, selectedAccount?.id) == null) {
                                         number = ""
                                     }
                                 }
