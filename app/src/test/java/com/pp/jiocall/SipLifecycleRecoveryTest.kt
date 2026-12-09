@@ -929,6 +929,130 @@ class SipLifecycleRecoveryTest {
         }
     }
 
+    @Test
+    fun signallingSocketLossWhileTheCallIsUpKeepsTheCallAlive() {
+        val callStates = CopyOnWriteArrayList<CallState>()
+        val byeReceived = AtomicBoolean(false)
+        val rehomes = CopyOnWriteArrayList<SipMessage>()
+        val server = FakeTcpSipServer { connId, socket, out, msg ->
+            when (msg.method) {
+                "REGISTER" -> sendSipResponse(out, msg, 200, "OK", extraHeaders = mapOf("Expires" to "3600"))
+                "INVITE" -> {
+                    // An INVITE on a later connection is the dialog being re-homed.
+                    if (connId > 1) rehomes += msg
+                    sendSipResponse(out, msg, 100, "Trying")
+                    sendSipResponse(out, msg, 180, "Ringing")
+                    sendSipResponse(
+                        out = out,
+                        req = msg,
+                        code = 200,
+                        reason = "OK",
+                        extraHeaders = mapOf(
+                            "Contact" to "<sip:srv@127.0.0.1:${socket.localPort};transport=tcp>",
+                            "Content-Type" to "application/sdp",
+                        ),
+                        body = LOOPBACK_PCMU_SDP,
+                    )
+                }
+                "BYE" -> {
+                    byeReceived.set(true)
+                    sendSipResponse(out, msg, 200, "OK")
+                }
+            }
+        }
+
+        server.use {
+            val agent = SipAccount(
+                context = newTestContext(),
+                initial = testAccount(server.port),
+                settings = { AppSettings() },
+                onRegistration = { _, _, _, _ -> },
+                onIncoming = { _, _ -> },
+                onCallUpdate = { _, call -> callStates += call.state },
+            )
+            try {
+                agent.start()
+                awaitCondition(8_000L, "REGISTERED") { agent.registrationState == RegState.REGISTERED }
+                val call = agent.dial("+919876543210")!!
+                awaitCondition(8_000L, "call ACTIVE; states=$callStates") { call.state == CallState.ACTIVE }
+
+                // The operator's SBC recycles its TLS socket while people are talking.
+                server.closeConnections()
+
+                awaitCondition(10_000L, "dialog re-homed on the new connection") { rehomes.isNotEmpty() }
+                assertEquals(
+                    "A lost signalling socket must not hang up a live call",
+                    CallState.ACTIVE,
+                    call.state,
+                )
+                assertTrue("The call must stay live in the agent", agent.isLive(call.callId))
+                assertTrue("The re-home must be an in-dialog re-INVITE", rehomes.first().cseq() > 1L)
+                assertTrue("The re-home must carry a media offer", rehomes.first().body.contains("m=audio"))
+                assertFalse("Losing the signalling socket must not send BYE", byeReceived.get())
+                agent.hangup(call)
+            } finally {
+                agent.stop(unregister = false)
+            }
+        }
+    }
+
+    @Test
+    fun sessionExpiresFromTheNetworkIsRefreshedWithAReInvite() {
+        val refreshes = CopyOnWriteArrayList<SipMessage>()
+        val server = FakeTcpSipServer { _, socket, out, msg ->
+            when (msg.method) {
+                "REGISTER" -> sendSipResponse(out, msg, 200, "OK", extraHeaders = mapOf("Expires" to "3600"))
+                "INVITE" -> {
+                    // The initial INVITE carries our own offer; anything after it with
+                    // a Session-Expires is the RFC 4028 refresh.
+                    if (msg.cseq() > 1L && !msg.header("Session-Expires").isNullOrEmpty()) refreshes += msg
+                    sendSipResponse(out, msg, 100, "Trying")
+                    sendSipResponse(
+                        out = out,
+                        req = msg,
+                        code = 200,
+                        reason = "OK",
+                        extraHeaders = mapOf(
+                            "Contact" to "<sip:srv@127.0.0.1:${socket.localPort};transport=tcp>",
+                            "Content-Type" to "application/sdp",
+                            "Session-Expires" to "1800;refresher=uac",
+                        ),
+                        body = LOOPBACK_PCMU_SDP,
+                    )
+                }
+                "BYE" -> sendSipResponse(out, msg, 200, "OK")
+            }
+        }
+
+        server.use {
+            val agent = SipAccount(
+                context = newTestContext(),
+                initial = testAccount(server.port),
+                settings = { AppSettings() },
+                onRegistration = { _, _, _, _ -> },
+                onIncoming = { _, _ -> },
+                onCallUpdate = { _, _ -> },
+            )
+            agent.sessionRefreshOverrideMs = 800L
+            try {
+                agent.start()
+                awaitCondition(8_000L, "REGISTERED") { agent.registrationState == RegState.REGISTERED }
+                val call = agent.dial("+919876543210")!!
+                awaitCondition(8_000L, "call ACTIVE") { call.state == CallState.ACTIVE }
+
+                awaitCondition(6_000L, "session refresh re-INVITE for refresher=uac") { refreshes.isNotEmpty() }
+                assertTrue(
+                    "The refresh has to carry the session expiry it keeps alive",
+                    refreshes.first().header("Session-Expires").orEmpty().contains("1800"),
+                )
+                assertEquals("Refreshing the session must not end the call", CallState.ACTIVE, call.state)
+                agent.hangup(call)
+            } finally {
+                agent.stop(unregister = false)
+            }
+        }
+    }
+
     private class FakeTcpSipServer(
         private val onRequest: (connId: Int, socket: Socket, out: OutputStream, msg: SipMessage) -> Unit,
     ) : AutoCloseable {
@@ -1003,6 +1127,13 @@ class SipLifecycleRecoveryTest {
                 prev2 = prev1
                 prev1 = b
             }
+        }
+
+        /** Drops every accepted socket, the way a restarted SBC would. */
+        fun closeConnections() {
+            val open = sockets.toList()
+            sockets.clear()
+            open.forEach { runCatching { it.close() } }
         }
 
         override fun close() {

@@ -2,6 +2,7 @@ package com.pp.jiocall.sip
 
 import android.content.Context
 import android.util.Log
+import android.view.Surface
 import com.pp.jiocall.data.Account
 import com.pp.jiocall.data.AppSettings
 import com.pp.jiocall.data.PhoneUtils
@@ -15,7 +16,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.pjsip.pjsua2.AccountConfig
 import org.pjsip.pjsua2.AudioMedia
 import org.pjsip.pjsua2.AudioMediaRecorder
@@ -23,6 +30,7 @@ import org.pjsip.pjsua2.AuthCredInfo
 import org.pjsip.pjsua2.Call
 import org.pjsip.pjsua2.CallInfo
 import org.pjsip.pjsua2.CallOpParam
+import org.pjsip.pjsua2.CallVidSetStreamParam
 import org.pjsip.pjsua2.CodecFmtp
 import org.pjsip.pjsua2.CodecFmtpVector
 import org.pjsip.pjsua2.Endpoint
@@ -30,23 +38,42 @@ import org.pjsip.pjsua2.EpConfig
 import org.pjsip.pjsua2.IpChangeParam
 import org.pjsip.pjsua2.LogEntry
 import org.pjsip.pjsua2.LogWriter
+import org.pjsip.pjsua2.MediaSize
+import org.pjsip.pjsua2.OnCallMediaEventParam
 import org.pjsip.pjsua2.OnCallMediaStateParam
+import org.pjsip.pjsua2.OnCallRxOfferParam
+import org.pjsip.pjsua2.OnCallRxReinviteParam
 import org.pjsip.pjsua2.OnCallSdpCreatedParam
 import org.pjsip.pjsua2.OnCallStateParam
+import org.pjsip.pjsua2.OnCallTsxStateParam
 import org.pjsip.pjsua2.OnIncomingCallParam
 import org.pjsip.pjsua2.OnRegStateParam
+import org.pjsip.pjsua2.OnTransportStateParam
+import org.pjsip.pjsua2.pjsip_transport_state
+import org.pjsip.pjsua2.pjsip_tsx_state_e
 import org.pjsip.pjsua2.SipHeader
 import org.pjsip.pjsua2.SipHeaderVector
 import org.pjsip.pjsua2.SipTxOption
 import org.pjsip.pjsua2.TransportConfig
+import org.pjsip.pjsua2.VideoPreview
+import org.pjsip.pjsua2.VideoPreviewOpParam
+import org.pjsip.pjsua2.VideoWindow
+import org.pjsip.pjsua2.VideoWindowHandle
+import org.pjsip.pjsua2.WindowHandle
+import org.pjsip.pjsua2.pjmedia_dir
+import org.pjsip.pjsua2.pjmedia_event_type
+import org.pjsip.pjsua2.pjmedia_orient
 import org.pjsip.pjsua2.pjmedia_type
+import org.pjsip.pjsua2.pjmedia_vid_stream_rc_method
 import org.pjsip.pjsua2.pjsip_inv_state
 import org.pjsip.pjsua2.pjsip_status_code
 import org.pjsip.pjsua2.pjsip_transport_type_e
 import org.pjsip.pjsua2.pjsua_100rel_use
 import org.pjsip.pjsua2.pjsua_call_flag
 import org.pjsip.pjsua2.pjsua_call_media_status
+import org.pjsip.pjsua2.pjsua_call_vid_strm_op
 import org.pjsip.pjsua2.pjsua_sip_timer_use
+import org.pjsip.pjsua2.pjsua_vid_req_keyframe_method
 import java.io.File
 import org.pjsip.pjsua2.pjmedia_srtp_use
 import java.util.Locale
@@ -62,6 +89,20 @@ import org.pjsip.pjsua2.Account as PjAccount
  */
 internal object PjsipRuntime {
     private const val TAG = "PjsipRuntime"
+
+    /**
+     * True: `jniLibs/libpjsua2.so` is the jf-landline build, whose pjmedia is
+     * compiled without assertions. The earlier library aborted the process in
+     * the OpenCORE AMR-NB decoder (`basic_op.c` `div_s()` "Division Error");
+     * this one carries a full 198 call on AMR at 0% loss. Jio's trunks accept
+     * AMR only (G.711 offers are answered 488), so pjsua2 is the call engine for
+     * these accounts now, exactly like RusTone.
+     *
+     * Keep AMR-WB off the offer list if the library is ever replaced with one
+     * that lacks the MediaCodec AMR-WB path (PJMEDIA_HAS_AND_MEDIA_AMRNB=0),
+     * because and_aud_mediacodec.cpp then never allocates codec_setting.
+     */
+    private const val NATIVE_AMR_USABLE = true
     private val lock = Any()
     private val loadAttempted = AtomicBoolean(false)
     @Volatile private var librariesLoaded = false
@@ -72,8 +113,30 @@ internal object PjsipRuntime {
     private var tlsTransportId: Int = -1
     private var tcpTransportId: Int = -1
     private var udpTransportId: Int = -1
+    @Volatile var defaultCaptureDevId: Int = -1
+        private set
+    @Volatile var defaultRenderDevId: Int = -2
+        private set
     @Volatile private var startedAtMs: Long = 0L
     @Volatile private var lastIpChangeMs: Long = 0L
+
+    /**
+     * When pjsua last reported a transport going away, and which transport it
+     * was. A call whose transport is gone can never receive the peer's BYE, so
+     * the dialog would stay CONFIRMED forever; the call watchdog uses this to
+     * end such calls instead of leaving a silent "connected" call on screen.
+     */
+    @Volatile var transportDownSinceMs: Long = 0L
+        private set
+    @Volatile var transportDownType: String = ""
+        private set
+
+    /** Last drop, kept after a reconnect: evidence a call's transport flapped. */
+    @Volatile var lastTransportDropAtMs: Long = 0L
+        private set
+    @Volatile var lastTransportDropType: String = ""
+        private set
+    @Volatile private var amrWbWarningPending: Boolean = true
 
     private val sipMsgBufferLock = Any()
     private val sipMsgBuffer = StringBuilder()
@@ -96,7 +159,7 @@ internal object PjsipRuntime {
         return librariesLoaded
     }
 
-    fun ensureInitialized(preferredCodecs: List<String>): Endpoint? = synchronized(lock) {
+    fun ensureInitialized(preferredCodecs: List<String>, context: Context? = null): Endpoint? = synchronized(lock) {
         if (!isAvailable()) return@synchronized null
         endpoint?.let { ep ->
             if (initialized) {
@@ -107,7 +170,31 @@ internal object PjsipRuntime {
         }
 
         return@synchronized runCatching {
-            val ep = Endpoint()
+            val ep = object : Endpoint() {
+                override fun onTransportState(prm: OnTransportStateParam?) {
+                    val state = prm?.state ?: return
+                    val type = prm.type.orEmpty()
+                    when (state) {
+                        pjsip_transport_state.PJSIP_TP_STATE_DISCONNECTED,
+                        pjsip_transport_state.PJSIP_TP_STATE_SHUTDOWN,
+                        -> {
+                            val now = System.currentTimeMillis()
+                            transportDownType = type
+                            transportDownSinceMs = now
+                            lastTransportDropType = type
+                            lastTransportDropAtMs = now
+                            Log.w(TAG, "transport down ($type); armed call watchdog")
+                        }
+                        pjsip_transport_state.PJSIP_TP_STATE_CONNECTED -> {
+                            if (transportDownSinceMs != 0L) {
+                                Log.i(TAG, "transport back ($type); watchdog disarmed")
+                            }
+                            transportDownType = type
+                            transportDownSinceMs = 0L
+                        }
+                    }
+                }
+            }
             ep.libCreate()
 
             val epConfig = EpConfig()
@@ -132,17 +219,26 @@ internal object PjsipRuntime {
             epConfig.medConfig.apply {
                 sndAutoCloseTime = 1
                 ecTailLen = 0L // Hardware AEC via Android AudioManager MODE_IN_COMMUNICATION
-                clockRate = 8_000L
-                sndClockRate = 8_000L
+                clockRate = 16_000L
+                sndClockRate = 16_000L
                 channelCount = 1L
                 noVad = true
                 sndUseSwClock = false
                 sndPlayLatency = 100L
                 sndRecLatency = 100L
-                jbInit = 40
-                jbMinPre = 20
-                jbMaxPre = 80
-                jbMax = 300
+                jbInit = 20
+                jbMinPre = 10
+                jbMaxPre = 50
+                jbMax = 150
+            }
+
+            context?.let { ctx ->
+                runCatching {
+                    val cm = ctx.getSystemService(android.hardware.camera2.CameraManager::class.java)
+                    if (cm != null) {
+                        org.pjsip.PjCameraInfo2.SetCameraManager(cm)
+                    }
+                }
             }
 
             ep.libInit(epConfig)
@@ -168,6 +264,7 @@ internal object PjsipRuntime {
 
             ep.libStart()
             configureCodecsLocked(ep, preferredCodecs)
+            configureVideoLocked(ep, context)
 
             endpoint = ep
             initialized = true
@@ -192,6 +289,11 @@ internal object PjsipRuntime {
         Transport.TLS -> tlsTransportId
         Transport.TCP -> tcpTransportId
         Transport.UDP -> udpTransportId
+    }
+
+    /** A successful REGISTER proves the transport is usable again. */
+    fun clearTransportDown() {
+        transportDownSinceMs = 0L
     }
 
     fun handleNetworkChanged() {
@@ -227,8 +329,26 @@ internal object PjsipRuntime {
     }
 
     private fun configureCodecsLocked(ep: Endpoint, preferredCodecs: List<String>) {
+        // The bundled libpjsua2.so (all ABIs) is built with
+        // PJMEDIA_HAS_AND_MEDIA_AMRNB=0 while MediaCodec AMR-WB is enabled.
+        // and_aud_mediacodec.cpp allocates and_media_private::codec_setting
+        // only inside "#if PJMEDIA_HAS_AND_MEDIA_AMRNB", so with AMRNB
+        // compiled out an AMR-WB stream runs with codec_setting == NULL and
+        // pack_amr()/parse_amr() segfault on the first frame, killing the
+        // process mid-call. Keep AMR-WB disabled here until the native
+        // library is rebuilt with PJMEDIA_HAS_AND_MEDIA_AMRNB=1.
+        if (!NATIVE_AMR_USABLE && amrWbWarningPending) {
+            amrWbWarningPending = false
+            Log.w(
+                TAG,
+                "AMR disabled for native PJSIP: the bundled libpjsua2 aborts " +
+                    "on AMR-WB (uninitialised MediaCodec codec_setting) and on " +
+                    "AMR-NB (div_s assert in the decoder post-filter)",
+            )
+        }
         val desired = preferredCodecs.mapNotNull { Codec.fromSetting(it) }
-            .ifEmpty { listOf(Codec.AMR_WB, Codec.AMR_NB, Codec.PCMA, Codec.PCMU) }
+            .filterNot { it.isAmr && !NATIVE_AMR_USABLE }
+            .ifEmpty { listOf(Codec.PCMA, Codec.PCMU) }
 
         val list = ep.codecEnum2()
         for (i in 0 until list.size) {
@@ -286,6 +406,112 @@ internal object PjsipRuntime {
                 }
             }
         }
+    }
+
+    private fun configureVideoLocked(ep: Endpoint, context: Context? = null) {
+        runCatching {
+            val vidMgr = ep.vidDevManager()
+            val count = vidMgr.devCount.toInt()
+            var frontCap = -1
+            var anyCap = -1
+            var glRender = -1
+            var anyRender = -1
+            val desc = mutableListOf<String>()
+            for (idx in 0 until count) {
+                val info = runCatching { vidMgr.getDevInfo(idx) }.getOrNull() ?: continue
+                val driver = info.driver.orEmpty()
+                val name = info.name.orEmpty()
+                val dir = info.dir
+                desc += "${info.id}:$name($driver,dir=$dir)"
+                val isCapture = (dir and pjmedia_dir.PJMEDIA_DIR_CAPTURE) != 0
+                val isRender = (dir and pjmedia_dir.PJMEDIA_DIR_RENDER) != 0
+                if (isCapture && !driver.equals("Colorbar", ignoreCase = true)) {
+                    if (anyCap < 0) anyCap = info.id
+                    if (frontCap < 0 && name.contains("front", ignoreCase = true)) {
+                        frontCap = info.id
+                    }
+                }
+                if (isRender && !driver.equals("Null", ignoreCase = true)) {
+                    if (anyRender < 0) anyRender = info.id
+                    if (glRender < 0 && (driver.contains("OpenGL", ignoreCase = true) || name.contains("OpenGL", ignoreCase = true))) {
+                        glRender = info.id
+                    }
+                }
+            }
+            defaultCaptureDevId = if (frontCap >= 0) frontCap else anyCap
+            defaultRenderDevId = when {
+                glRender >= 0 -> glRender
+                anyRender >= 0 -> anyRender
+                else -> -2
+            }
+            val (sensorOrient, uprightSize) = resolveCaptureOrientationAndSize(context)
+            if (defaultCaptureDevId >= 0) {
+                val pjOrient = when (sensorOrient) {
+                    90 -> pjmedia_orient.PJMEDIA_ORIENT_ROTATE_90DEG
+                    180 -> pjmedia_orient.PJMEDIA_ORIENT_ROTATE_180DEG
+                    0 -> pjmedia_orient.PJMEDIA_ORIENT_NATURAL
+                    else -> pjmedia_orient.PJMEDIA_ORIENT_ROTATE_270DEG
+                }
+                runCatching { vidMgr.setCaptureOrient(defaultCaptureDevId, pjOrient, true) }
+            }
+            val vidCodecs = ep.videoCodecEnum2()
+            val codecNames = mutableListOf<String>()
+            for (i in 0 until vidCodecs.size) {
+                val id = vidCodecs[i].codecId ?: continue
+                val isH264 = id.contains("H264", ignoreCase = true)
+                val prio: Short = if (isH264) 255 else 0
+                runCatching { ep.videoCodecSetPriority(id, prio) }
+                if (isH264) {
+                    runCatching {
+                        val param = ep.getVideoCodecParam(id)
+                        param?.encFmt?.let { fmt ->
+                            // Match hardware Camera2 output size after sensor orientation turn so
+                            // android_dev/pjmedia sends upright frames with zero black-bar padding.
+                            fmt.width = uprightSize.first.toLong()
+                            fmt.height = uprightSize.second.toLong()
+                            fmt.fpsNum = 30
+                            fmt.fpsDenum = 1
+                            fmt.avgBps = 320_000L
+                            fmt.maxBps = 400_000L
+                            codecNames += "$id(${fmt.width}x${fmt.height}@${fmt.fpsNum}fps,${fmt.avgBps}bps)"
+                        }
+                        if (param != null) ep.setVideoCodecParam(id, param)
+                    }
+                } else {
+                    codecNames += "$id(off)"
+                }
+            }
+            Log.i(
+                TAG,
+                "PJSIP video cap=$defaultCaptureDevId orient=$sensorOrient enc=${uprightSize.first}x${uprightSize.second} render=$defaultRenderDevId devs=$desc codecs=$codecNames",
+            )
+        }.onFailure { err ->
+            Log.w(TAG, "PJSIP video setup failed: ${err.message}")
+        }
+    }
+
+    private fun resolveCaptureOrientationAndSize(context: Context?): Pair<Int, Pair<Int, Int>> {
+        val cm = context?.getSystemService(android.hardware.camera2.CameraManager::class.java)
+        if (cm != null) {
+            val camId = runCatching {
+                val ids = cm.cameraIdList
+                ids.firstOrNull { id ->
+                    cm.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
+                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
+                } ?: ids.firstOrNull()
+            }.getOrNull()
+            if (camId != null) {
+                val chars = runCatching { cm.getCameraCharacteristics(camId) }.getOrNull()
+                val sensor = chars?.get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION) ?: 270
+                val sizes = chars?.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?.getOutputSizes(android.graphics.ImageFormat.YUV_420_888)
+                    ?.map { it.width to it.height }
+                    .orEmpty()
+                val picked = VideoGeometry.pickEncoderSize(sizes) ?: (640 to 480)
+                return sensor to VideoGeometry.uprightSize(picked.first, picked.second, sensor)
+            }
+        }
+        return 270 to (480 to 640)
     }
 
     private fun captureWireSipLog(rawChunk: String) {
@@ -373,6 +599,8 @@ internal class PjsipAccountSession(
         private set
     @Volatile private var currentSpeaker: Boolean = settings().speakerphone
     @Volatile private var pjAccount: InnerAccount? = null
+    /** True once `create()` returned, i.e. the account's pjsua id is valid. */
+    @Volatile private var accountReady = false
     @Volatile private var activeAccountKey: String = ""
     @Volatile private var credRefreshAttempted = false
     @Volatile private var pendingReconnectAfterCall = false
@@ -398,7 +626,7 @@ internal class PjsipAccountSession(
             return
         }
 
-        val ep = PjsipRuntime.ensureInitialized(settings().codecs())
+        val ep = PjsipRuntime.ensureInitialized(settings().codecs(), context)
         if (ep == null) {
             publishReg(RegState.FAILED, "PJSIP engine failed to load", 500)
             return
@@ -415,6 +643,22 @@ internal class PjsipAccountSession(
                     PjsipRuntime.handleKeepAlive()
                 }
             }
+        }
+    }
+
+    /**
+     * pjsua2 asserts (and aborts the process) when `setRegistration` reaches an
+     * account object it has not finished creating: `pjsua_acc_set_registration`
+     * checks that the account id is in range, and it is still -1 until
+     * `create()` returns. A probe therefore only ever touches an account that is
+     * created and still the current one.
+     */
+    private fun probeRegistration() {
+        val acc = pjAccount ?: return
+        if (!accountReady || pjAccount !== acc) return
+        synchronized(accountCreateLock) {
+            if (!accountReady || pjAccount !== acc) return
+            PjsipRuntime.withEndpoint { runCatching { acc.setRegistration(true) } }
         }
     }
 
@@ -441,11 +685,7 @@ internal class PjsipAccountSession(
             credRefreshAttempted = false
             start()
         } else {
-            scope.launch {
-                PjsipRuntime.withEndpoint {
-                    runCatching { pjAccount?.setRegistration(true) }
-                }
-            }
+            scope.launch { probeRegistration() }
         }
     }
 
@@ -461,11 +701,7 @@ internal class PjsipAccountSession(
         if (pjAccount == null || registrationState == RegState.FAILED || registrationState == RegState.UNREGISTERED) {
             start()
         } else if (forceProbe) {
-            scope.launch {
-                PjsipRuntime.withEndpoint {
-                    runCatching { pjAccount?.setRegistration(true) }
-                }
-            }
+            scope.launch { probeRegistration() }
         }
     }
 
@@ -490,18 +726,22 @@ internal class PjsipAccountSession(
             runCatching { handle.hangupInternal(decline = false, reason = "Signed out") }
         }
         val oldAcc = synchronized(lock) {
-            pjAccount.also { pjAccount = null }
+            pjAccount.also { pjAccount = null; accountReady = false }
         }
         if (oldAcc != null) {
             scope.launch {
                 if (unregister) {
-                    PjsipRuntime.withEndpoint {
-                        runCatching { oldAcc.setRegistration(false) }
+                    synchronized(accountCreateLock) {
+                        PjsipRuntime.withEndpoint {
+                            runCatching { oldAcc.setRegistration(false) }
+                        }
                     }
                     delay(150L)
                 }
-                PjsipRuntime.withEndpoint {
-                    runCatching { oldAcc.delete() }
+                synchronized(accountCreateLock) {
+                    PjsipRuntime.withEndpoint {
+                        runCatching { oldAcc.delete() }
+                    }
                 }
             }
         }
@@ -512,8 +752,13 @@ internal class PjsipAccountSession(
 
     fun isLive(callId: String): Boolean = calls.containsKey(callId)
 
-    fun dial(rawNumber: String): SipCall? {
+    internal fun videoStatsForTest(callId: String): Pair<Long, Long>? =
+        calls[callId]?.probeVideoProgress()
+
+    fun dial(rawNumber: String, video: Boolean = false): SipCall? {
         val acc = pjAccount ?: return null
+        // makeCall() on an account pjsua2 has not created yet aborts the process.
+        if (!accountReady) return null
         val number = applyDialPlan(rawNumber.trim())
         if (number.isEmpty()) return null
 
@@ -521,9 +766,22 @@ internal class PjsipAccountSession(
         val sipCall = SipCall(callId, outgoing = true, accountId = account.id, accountTitle = account.title()).apply {
             remoteNumber = number
             remoteUri = buildDialTargetUri(number)
+            dialedNumber = rawNumber.trim()
+            wantVideo = video
+            cameraOn = video
+            offerVideoInInvite = video
+            videoLinePresent = video
+            videoUpgradePendingByPeer = false
         }
 
         val handle = PjCallHandle(acc, null, sipCall)
+        handle.localCameraPaused = !video
+        if (video) {
+            org.pjsip.PjCamera2.SetCameraPaused(false)
+        }
+        val videoCtrl = PjsipVideoController(handle)
+        handle.videoController = videoCtrl
+        sipCall.videoTarget = videoCtrl
         calls[callId] = handle
         sipCall.qualityProvider = { handle.readQuality() }
         sipCall.onNativeMediaPause = { handle.pauseAudioRouting() }
@@ -534,8 +792,10 @@ internal class PjsipAccountSession(
                 try {
                     val prm = CallOpParam(true).apply {
                         opt.audioCount = 1L
-                        opt.videoCount = 0L
+                        opt.videoCount = if (video) 1L else 0L
                         opt.textCount = 0L
+                        opt.flag = opt.flag or pjsua_call_flag.PJSUA_CALL_NO_MEDIA_SYNC.toLong()
+                        opt.reqKeyframeMethod = pjsua_vid_req_keyframe_method.PJSUA_VID_REQ_KEYFRAME_RTCP_PLI.toLong()
                     }
                     if (isJioAccount(account)) {
                         prm.txOption.headers.add(
@@ -571,10 +831,28 @@ internal class PjsipAccountSession(
         return sipCall
     }
 
-    fun answer(call: SipCall) {
+    fun answer(call: SipCall, video: Boolean = call.wantVideo) {
         val handle = calls[call.callId] ?: return
         if (call.answered || call.state == CallState.ENDED || call.state == CallState.FAILED) return
         if (!handle.tryMarkAnswering()) return
+        call.wantVideo = video
+        call.cameraOn = video
+        call.videoUpgradePendingByPeer = false
+        if (!video) {
+            call.videoOfferedByPeer = false
+            call.videoLinePresent = false
+        } else {
+            call.videoLinePresent = true
+        }
+        handle.localCameraPaused = !video
+        if (video) {
+            org.pjsip.PjCamera2.SetCameraPaused(false)
+        }
+        if (video && handle.videoController == null) {
+            val ctrl = PjsipVideoController(handle)
+            handle.videoController = ctrl
+            call.videoTarget = ctrl
+        }
         scope.launch {
             handle.prepareAudioSession()
             PjsipRuntime.withEndpoint {
@@ -591,8 +869,10 @@ internal class PjsipAccountSession(
                 runCatching {
                     val prm = CallOpParam(true).apply {
                         opt.audioCount = 1L
-                        opt.videoCount = 0L
+                        opt.videoCount = if (video) 1L else 0L
                         opt.textCount = 0L
+                        opt.flag = opt.flag or pjsua_call_flag.PJSUA_CALL_NO_MEDIA_SYNC.toLong()
+                        opt.reqKeyframeMethod = pjsua_vid_req_keyframe_method.PJSUA_VID_REQ_KEYFRAME_RTCP_PLI.toLong()
                         statusCode = pjsip_status_code.PJSIP_SC_OK
                     }
                     handle.answer(prm)
@@ -685,6 +965,48 @@ internal class PjsipAccountSession(
         handle.scheduleHoldTransition(hold)
     }
 
+    fun setCamera(call: SipCall, on: Boolean) {
+        if (!call.answered || call.state == CallState.ENDED || call.state == CallState.FAILED) return
+        val handle = calls[call.callId] ?: return
+        if (handle.videoController == null) {
+            val ctrl = PjsipVideoController(handle)
+            handle.videoController = ctrl
+            call.videoTarget = ctrl
+        }
+        handle.localCameraPaused = !on
+        call.wantVideo = on || call.videoActive
+        call.cameraOn = on
+        if (on) {
+            call.videoLinePresent = true
+            call.videoRefused = false
+            call.videoUpgradePendingByPeer = false
+        } else {
+            call.videoSending = false
+        }
+        notifyCallUpdate(call)
+        scope.launch {
+            handle.applyCameraState()
+        }
+    }
+
+    fun disableVideo(call: SipCall) {
+        if (!call.answered || call.state == CallState.ENDED || call.state == CallState.FAILED) return
+        val handle = calls[call.callId] ?: return
+        handle.localCameraPaused = true
+        org.pjsip.PjCamera2.SetCameraPaused(true)
+        call.wantVideo = false
+        call.cameraOn = false
+        call.videoSending = false
+        call.videoActive = false
+        call.videoReceiving = false
+        call.videoLinePresent = false
+        call.videoUpgradePendingByPeer = false
+        notifyCallUpdate(call)
+        scope.launch {
+            handle.disableVideoStream()
+        }
+    }
+
     fun isRecording(callId: String): Boolean {
         val handle = calls[callId] ?: return false
         return handle.sipCall.recording || handle.isRecording
@@ -733,7 +1055,9 @@ internal class PjsipAccountSession(
                     return@withEndpoint
                 }
 
-                val prev = synchronized(lock) { pjAccount.also { pjAccount = null; activeAccountKey = "" } }
+                val prev = synchronized(lock) {
+                    pjAccount.also { pjAccount = null; accountReady = false; activeAccountKey = "" }
+                }
                 if (prev != null) {
                     runCatching { prev.setRegistration(false) }
                     runCatching { prev.delete() }
@@ -791,7 +1115,18 @@ internal class PjsipAccountSession(
                         },
                     )
                     accCfg.sipConfig.contactParams =
-                        ";+u.jio.jfv;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.gsma.rcs.telephony=\"none\""
+                        ";+u.jio.jfv;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.gsma.rcs.telephony=\"none\";video"
+                }
+
+                accCfg.videoConfig.autoShowIncoming = false
+                accCfg.videoConfig.autoTransmitOutgoing = true
+                accCfg.videoConfig.rateControlMethod =
+                    pjmedia_vid_stream_rc_method.PJMEDIA_VID_STREAM_RC_NONE
+                if (PjsipRuntime.defaultCaptureDevId >= 0) {
+                    accCfg.videoConfig.defaultCaptureDevice = PjsipRuntime.defaultCaptureDevId
+                }
+                if (PjsipRuntime.defaultRenderDevId >= 0) {
+                    accCfg.videoConfig.defaultRenderDevice = PjsipRuntime.defaultRenderDevId
                 }
 
                 accCfg.callConfig.prackUse = pjsua_100rel_use.PJSUA_100REL_OPTIONAL
@@ -821,10 +1156,17 @@ internal class PjsipAccountSession(
                 }
                 try {
                     wrapper.create(accCfg, true)
+                    val stillCurrent = synchronized(lock) { pjAccount === wrapper }
+                    if (!stillCurrent) {
+                        runCatching { wrapper.delete() }
+                    } else {
+                        accountReady = true
+                    }
                 } catch (t: Throwable) {
                     synchronized(lock) {
                         if (pjAccount === wrapper) {
                             pjAccount = null
+                            accountReady = false
                             activeAccountKey = ""
                         }
                     }
@@ -881,6 +1223,12 @@ internal class PjsipAccountSession(
     }
 
     private inner class InnerAccount : PjAccount() {
+        override fun delete() {
+            if (PjsipRuntime.withEndpoint { super.delete() } == null) {
+                super.delete()
+            }
+        }
+
         override fun onRegState(prm: OnRegStateParam?) {
             val code = prm?.code ?: 0
             val reason = prm?.reason
@@ -888,6 +1236,7 @@ internal class PjsipAccountSession(
             when {
                 code in 200..299 -> {
                     credRefreshAttempted = false
+                    PjsipRuntime.clearTransportDown()
                     publishReg(RegState.REGISTERED, null, code)
                 }
                 code in 400..499 && (code == 401 || code == 403 || code == 407) &&
@@ -915,6 +1264,14 @@ internal class PjsipAccountSession(
                 earlyCall.remoteUri = SipAccount.headerUri(remoteUri).ifEmpty { remoteUri }
                 earlyCall.remoteNumber = SipAccount.numberFrom(remoteUri).ifEmpty { PhoneUtils.cleanDialInput(remoteUri) }
                 earlyCall.remoteName = SipAccount.displayNameFrom(remoteUri)
+                val offerSdp = extractSdpBody(prm?.rdata?.wholeMsg)
+                val incomingVideo = info.remVideoCount > 0L || hasActiveVideoOffer(offerSdp)
+                earlyCall.videoOfferedByPeer = incomingVideo
+                earlyCall.videoLinePresent = incomingVideo
+                Log.i(
+                    "JioCall",
+                    "PJSIP onIncomingCall ${earlyCall.remoteNumber}: video=$incomingVideo remVidCnt=${info.remVideoCount} sdpLen=${offerSdp.length}",
+                )
 
                 if (cfg.dnd) {
                     handle.hangup(CallOpParam(true).apply { statusCode = pjsip_status_code.PJSIP_SC_BUSY_HERE })
@@ -952,10 +1309,13 @@ internal class PjsipAccountSession(
                 }
 
                 calls[earlyCall.callId] = handle
+                val videoCtrl = PjsipVideoController(handle)
+                handle.videoController = videoCtrl
+                earlyCall.videoTarget = videoCtrl
                 earlyCall.qualityProvider = { handle.readQuality() }
                 earlyCall.onNativeMediaPause = { handle.pauseAudioRouting() }
 
-                handle.answer(CallOpParam(true).apply { statusCode = pjsip_status_code.PJSIP_SC_RINGING })
+                handle.answer(CallOpParam(false).apply { statusCode = pjsip_status_code.PJSIP_SC_RINGING })
                 notifyIncoming(earlyCall)
                 notifyCallUpdate(earlyCall)
             } catch (e: Exception) {
@@ -966,12 +1326,73 @@ internal class PjsipAccountSession(
         }
     }
 
+    private fun extractHeader(wholeMsg: String, name: String): String? {
+        if (wholeMsg.isEmpty()) return null
+        val sep = wholeMsg.indexOf("\r\n\r\n").takeIf { it >= 0 } ?: wholeMsg.indexOf("\n\n")
+        val headers = if (sep >= 0) wholeMsg.substring(0, sep) else wholeMsg
+        return Regex("(?im)^$name:\\s*(.+)$").find(headers)?.groupValues?.get(1)?.trim()
+    }
+
+    private fun hasVideoCapabilityToken(contactHeader: String?): Boolean {
+        val raw = contactHeader?.substringAfter('>', contactHeader) ?: return false
+        return Regex("(?i)(?:^|[;\\s,])video(?:$|[;\\s,=])").containsMatchIn(raw)
+    }
+
+    private fun cseqMethodOf(wholeMsg: String): String =
+        extractHeader(wholeMsg, "CSeq")?.trim()?.substringAfterLast(' ')?.trim().orEmpty()
+
+    private fun statusCodeOf(wholeMsg: String): Int {
+        val firstLine = wholeMsg.lineSequence().firstOrNull()?.trim().orEmpty()
+        if (!firstLine.startsWith("SIP/2.0 ")) return 0
+        return firstLine.removePrefix("SIP/2.0 ").trimStart().takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+    }
+
+    private fun hasActiveVideoInCallInfo(ci: CallInfo): Boolean {
+        val mediaVec = ci.media
+        for (i in 0 until mediaVec.size) {
+            val m = mediaVec[i]
+            if (m.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
+                (m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+                    m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_LOCAL_HOLD ||
+                    m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun extractSdpBody(wholeMsg: String?): String {
+        val raw = wholeMsg.orEmpty()
+        if (raw.isEmpty()) return ""
+        val sep = raw.indexOf("\r\n\r\n").takeIf { it >= 0 } ?: raw.indexOf("\n\n")
+        return if (sep >= 0) raw.substring(sep).trimStart('\r', '\n') else ""
+    }
+
+    private fun hasActiveVideoOffer(offerSdp: String): Boolean {
+        val parsed = Sdp.parseVideo(offerSdp)
+        if (parsed != null) return parsed.usable
+        return Regex("(?m)^m=video\\s+[1-9]\\d*\\b").containsMatchIn(offerSdp) &&
+            !Regex("(?m)^a=inactive\\b").containsMatchIn(offerSdp.substringAfter("m=video"))
+    }
+
     private inner class PjCallHandle : Call {
         val sipCall: SipCall
+        var videoController: PjsipVideoController? = null
         private var audioController: CallAudioController? = null
         @Volatile private var recorder: AudioMediaRecorder? = null
         @Volatile private var recordingFile: File? = null
         @Volatile private var mediaConnected = false
+        @Volatile var localCameraPaused = false
+        @Volatile private var peerUpgradedVideo = false
+        @Volatile private var pendingReinviteOfferSdp: String? = null
+        @Volatile private var earlyVideoDroppedBeforeConfirm = false
+        @Volatile private var remoteContactHasVideo = false
+        @Volatile private var initial200OkHadSdp = false
+        @Volatile private var initial200OkHasActiveVideo = false
+        @Volatile private var directVideoRecoveryAttempted = false
+        @Volatile private var directVideoRecoveryInFlight = false
+        private val cameraMutex = Mutex()
         @Volatile private var micTransmitting = false
         @Volatile private var cachedQuality: CallQuality? = null
         private val qualityRefreshing = AtomicBoolean(false)
@@ -979,6 +1400,7 @@ internal class PjsipAccountSession(
         private val holdLock = Any()
         private var holdJob: Job? = null
         @Volatile private var lastReopenAtMs: Long = 0L
+        @Volatile private var mediaStallWatchdog: Job? = null
         val isRecording: Boolean get() = recorder != null
 
         fun tryMarkAnswering(): Boolean = answerRequested.compareAndSet(false, true)
@@ -1007,8 +1429,11 @@ internal class PjsipAccountSession(
                                 } else {
                                     val prm = CallOpParam(true).apply {
                                         opt.audioCount = 1L
-                                        opt.videoCount = 0L
-                                        opt.flag = pjsua_call_flag.PJSUA_CALL_UNHOLD.toLong()
+                                        opt.videoCount = if (sipCall.videoActive || sipCall.wantVideo) 1L else 0L
+                                        opt.textCount = 0L
+                                        opt.flag = pjsua_call_flag.PJSUA_CALL_UNHOLD.toLong() or
+                                            pjsua_call_flag.PJSUA_CALL_NO_MEDIA_SYNC.toLong()
+                                        opt.reqKeyframeMethod = pjsua_vid_req_keyframe_method.PJSUA_VID_REQ_KEYFRAME_RTCP_PLI.toLong()
                                     }
                                     reinvite(prm)
                                 }
@@ -1076,6 +1501,12 @@ internal class PjsipAccountSession(
             this.sipCall = sipCall
         }
 
+        override fun delete() {
+            if (PjsipRuntime.withEndpoint { super.delete() } == null) {
+                super.delete()
+            }
+        }
+
         override fun onCallSdpCreated(prm: OnCallSdpCreatedParam?) {
             val sdp = prm?.sdp ?: return
             val whole = sdp.wholeSdp ?: return
@@ -1113,6 +1544,7 @@ internal class PjsipAccountSession(
                     if (!sipCall.onHold) {
                         sipCall.state = CallState.ACTIVE
                         connectMedia(stopRingback = true)
+                        armMediaStallWatchdog()
                         // Match jf-landline: retry conference bridge attach at +300ms & +800ms
                         scope.launch {
                             delay(300L)
@@ -1123,6 +1555,36 @@ internal class PjsipAccountSession(
                     } else {
                         sipCall.state = CallState.HELD
                     }
+                    val ciPostConfirm = runCatching { if (id >= 0) getInfo() else null }.getOrNull()
+                    val hasActiveAfterConfirm = ciPostConfirm?.let { hasActiveVideoInCallInfo(it) } ?: false
+                    if (!hasActiveAfterConfirm &&
+                        sipCall.outgoing &&
+                        sipCall.offerVideoInInvite &&
+                        sipCall.wantVideo &&
+                        !directVideoRecoveryAttempted &&
+                        !sipCall.declinedByUser
+                    ) {
+                        val shouldRecover = (!initial200OkHadSdp && earlyVideoDroppedBeforeConfirm) ||
+                            (remoteContactHasVideo && !initial200OkHasActiveVideo)
+                        if (shouldRecover) {
+                            directVideoRecoveryAttempted = true
+                            directVideoRecoveryInFlight = true
+                            localCameraPaused = false
+                            sipCall.videoRefused = false
+                            sipCall.cameraOn = true
+                            sipCall.videoLinePresent = true
+                            org.pjsip.PjCamera2.SetCameraPaused(false)
+                            Log.i(
+                                "JioCall",
+                                "PJSIP direct video ${sipCall.remoteNumber}: early video dropped before 200 OK " +
+                                    "(200Sdp=$initial200OkHadSdp, peerVideoContact=$remoteContactHasVideo); re-enabling video",
+                            )
+                            recoverDirectVideoAfterConfirm()
+                        }
+                    }
+                    if (ciPostConfirm != null) {
+                        runCatching { syncVideoMediaLocked(ciPostConfirm) }
+                    }
                     if (settings().autoRecord && !sipCall.recording) {
                         scope.launch { startRecording(sipCall) }
                     }
@@ -1130,6 +1592,7 @@ internal class PjsipAccountSession(
                 }
                 pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> {
                     ToneGenerator.stopRingback()
+                    sipCall.failureCode = code
                     val endReason = if (code >= 400 && code != 487) {
                         "Call failed ($code ${reason.ifEmpty { "Ended" }})"
                     } else {
@@ -1142,6 +1605,120 @@ internal class PjsipAccountSession(
                     }
                     markEnded(targetState, endReason)
                 }
+            }
+        }
+
+        override fun onCallTsxState(prm: OnCallTsxStateParam?) {
+            val rdata = runCatching { prm?.e?.body?.tsxState?.src?.rdata }.getOrNull() ?: return
+            val whole = runCatching { rdata.wholeMsg }.getOrNull().orEmpty()
+            if (whole.isBlank()) return
+            val contact = extractHeader(whole, "Contact")
+            val cseqMethod = cseqMethodOf(whole)
+            val status = statusCodeOf(whole)
+            val body = extractSdpBody(whole)
+            val tsxState = runCatching { prm?.e?.body?.tsxState?.tsx?.state }.getOrNull() ?: -1
+
+            if (!sipCall.answered) {
+                if (contact != null) {
+                    if (hasVideoCapabilityToken(contact)) {
+                        remoteContactHasVideo = true
+                    } else if (cseqMethod.equals("INVITE", ignoreCase = true) && status in 200..299) {
+                        remoteContactHasVideo = false
+                    }
+                }
+                if (cseqMethod.equals("INVITE", ignoreCase = true) && status in 200..299) {
+                    initial200OkHadSdp = body.isNotBlank()
+                    initial200OkHasActiveVideo = body.isNotBlank() && hasActiveVideoOffer(body)
+                }
+            } else if (directVideoRecoveryInFlight && cseqMethod.equals("INVITE", ignoreCase = true) && status >= 200) {
+                val rejectedRecovery = status !in 200..299 || (body.isNotBlank() && !hasActiveVideoOffer(body))
+                val completed = tsxState == pjsip_tsx_state_e.PJSIP_TSX_STATE_COMPLETED ||
+                    tsxState == pjsip_tsx_state_e.PJSIP_TSX_STATE_CONFIRMED ||
+                    tsxState == pjsip_tsx_state_e.PJSIP_TSX_STATE_TERMINATED
+                if (rejectedRecovery && completed) {
+                    directVideoRecoveryInFlight = false
+                    scope.launch {
+                        PjsipRuntime.withEndpoint {
+                            if (id >= 0) syncVideoMediaLocked(getInfo())
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun onCallRxReinvite(prm: OnCallRxReinviteParam?) {
+            val bodyFromMsg = extractSdpBody(prm?.rdata?.wholeMsg)
+            pendingReinviteOfferSdp = prm?.offer?.wholeSdp?.takeIf { it.isNotBlank() }
+                ?: bodyFromMsg.takeIf { it.isNotBlank() }
+        }
+
+        override fun onCallRxOffer(prm: OnCallRxOfferParam?) {
+            val reinviteFallback = pendingReinviteOfferSdp.also { pendingReinviteOfferSdp = null }.orEmpty()
+            val offerSdp = prm?.offer?.wholeSdp?.takeIf { it.isNotBlank() } ?: reinviteFallback
+            val hasActiveVideo = hasActiveVideoOffer(offerSdp)
+            Log.i("JioCall", "PJSIP onCallRxOffer ${sipCall.remoteNumber}: video=$hasActiveVideo sdpLen=${offerSdp.length}")
+            prm?.opt?.let { opt ->
+                opt.audioCount = 1L
+                opt.videoCount = if (hasActiveVideo) 1L else 0L
+                opt.textCount = 0L
+                opt.flag = opt.flag or pjsua_call_flag.PJSUA_CALL_NO_MEDIA_SYNC.toLong()
+                opt.reqKeyframeMethod = pjsua_vid_req_keyframe_method.PJSUA_VID_REQ_KEYFRAME_RTCP_PLI.toLong()
+            }
+            if (hasActiveVideo) {
+                earlyVideoDroppedBeforeConfirm = false
+                if (sipCall.answered && !sipCall.wantVideo && !sipCall.videoActive) {
+                    peerUpgradedVideo = true
+                    localCameraPaused = true
+                    org.pjsip.PjCamera2.SetCameraPaused(true)
+                    sipCall.videoUpgradePendingByPeer = true
+                }
+                sipCall.videoRefused = false
+                sipCall.videoOfferedByPeer = true
+                sipCall.videoLinePresent = true
+                if (videoController == null) {
+                    val ctrl = PjsipVideoController(this)
+                    videoController = ctrl
+                    sipCall.videoTarget = ctrl
+                }
+                notifyCallUpdate(sipCall)
+            } else if (!sipCall.answered && sipCall.outgoing && sipCall.offerVideoInInvite && sipCall.wantVideo) {
+                // Early UPDATE/re-offer before 200 OK (e.g., Jio ISBC tearing down its
+                // early-media server video before bridging the peer): stop the early
+                // stream cleanly while keeping the user's outgoing video intent until 200 OK.
+                earlyVideoDroppedBeforeConfirm = true
+                peerUpgradedVideo = false
+                localCameraPaused = true
+                sipCall.cameraOn = true
+                sipCall.videoActive = false
+                sipCall.videoSending = false
+                sipCall.videoReceiving = false
+                sipCall.videoLinePresent = true
+                sipCall.videoUpgradePendingByPeer = false
+                videoController?.stopPreview()
+                notifyCallUpdate(sipCall)
+            } else if (sipCall.videoActive || sipCall.videoLinePresent || sipCall.wantVideo || sipCall.videoUpgradePendingByPeer) {
+                peerUpgradedVideo = false
+                localCameraPaused = true
+                sipCall.wantVideo = false
+                sipCall.cameraOn = false
+                sipCall.videoActive = false
+                sipCall.videoSending = false
+                sipCall.videoReceiving = false
+                sipCall.videoLinePresent = false
+                sipCall.videoUpgradePendingByPeer = false
+                videoController?.stopPreview()
+                notifyCallUpdate(sipCall)
+            }
+        }
+
+        override fun onCallMediaEvent(prm: OnCallMediaEventParam?) {
+            val evType = prm?.ev?.type ?: return
+            if (evType == pjmedia_event_type.PJMEDIA_EVENT_FMT_CHANGED ||
+                evType == pjmedia_event_type.PJMEDIA_EVENT_ORIENT_CHANGED
+            ) {
+                val ci = runCatching { getInfo() }.getOrNull() ?: return
+                syncVideoMediaLocked(ci)
+                videoController?.refreshWindowAspectsAsync()
             }
         }
 
@@ -1162,6 +1739,7 @@ internal class PjsipAccountSession(
                     }
                 }
             }
+            syncVideoMediaLocked(ci)
             if (hasRemoteActive && !sipCall.onHold) {
                 if (audioController != null) {
                     connectMedia(stopRingback = sipCall.answered)
@@ -1212,6 +1790,7 @@ internal class PjsipAccountSession(
         }
 
         private fun findCallAudioMedia(): AudioMedia? {
+            if (runCatching { id }.getOrDefault(-1) < 0) return null
             runCatching { getAudioMedia(-1) }.getOrNull()?.let { return it }
             val ci = runCatching { getInfo() }.getOrNull() ?: return null
             val mediaVec = ci.media
@@ -1472,10 +2051,10 @@ internal class PjsipAccountSession(
         }
 
         private fun sampleQualityFromNative(): CallQuality? {
-            if (!sipCall.answered) return null
+            if (!sipCall.answered || runCatching { id }.getOrDefault(-1) < 0) return null
             return PjsipRuntime.withEndpoint { ep ->
-                val info = getStreamInfo(0L)
-                val stat = getStreamStat(0L)
+                val info = runCatching { getStreamInfo(0L) }.getOrNull() ?: return@withEndpoint null
+                val stat = runCatching { getStreamStat(0L) }.getOrNull() ?: return@withEndpoint null
                 val codecRaw = info.codecName.orEmpty().substringBefore('/').ifEmpty { "AMR-WB" }
                 val rate = info.codecClockRate.toInt().takeIf { it > 0 } ?: 16_000
                 val rx = stat.rtcp.rxStat.pkt
@@ -1487,10 +2066,25 @@ internal class PjsipAccountSession(
                 val callTxLvl = runCatching { callAud?.txLevel }.getOrNull() ?: -1L
                 val playRxLvl = runCatching { adm.playbackDevMedia?.rxLevel }.getOrNull() ?: -1L
                 val capTxLvl = runCatching { adm.captureDevMedia?.txLevel }.getOrNull() ?: -1L
+                val vidSuffix = runCatching {
+                    val ci = getInfo()
+                    val vIdx = (0 until ci.media.size).firstOrNull { idx ->
+                        val m = ci.media[idx]
+                        m.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
+                            m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE
+                    }
+                    if (vIdx != null) {
+                        videoController?.refreshWindowAspectsOnceAsync()
+                        val vStat = getStreamStat(vIdx.toLong())
+                        " vidRx=${vStat.rtcp.rxStat.pkt} vidTx=${vStat.rtcp.txStat.pkt}"
+                    } else {
+                        ""
+                    }
+                }.getOrDefault("")
                 Log.d(
                     "JioCall",
                     "PJSIP stats ${sipCall.remoteNumber}: codec=$codecRaw@$rate rx=$rx tx=$tx lost=$lost " +
-                        "callRx=$callRxLvl callTx=$callTxLvl playRx=$playRxLvl capTx=$capTxLvl",
+                        "callRx=$callRxLvl callTx=$callTxLvl playRx=$playRxLvl capTx=$capTxLvl$vidSuffix",
                 )
                 val total = rx + lost
                 val lossPct = if (total <= 0L) 0f else (lost * 100f / total.toFloat()).coerceIn(0f, 100f)
@@ -1507,16 +2101,131 @@ internal class PjsipAccountSession(
             }
         }
 
+        /**
+         * pjsua cannot end a call whose transport has gone away: the remote BYE
+         * can never arrive, so the dialog stays CONFIRMED and the UI keeps
+         * showing a live call with no audio. Silence alone is not evidence of
+         * that (an IVR that plays nothing sends no RTP for tens of seconds), so
+         * this watchdog waits for the endpoint's transport-state notification:
+         * a drop that is not followed by a reconnect within the grace period
+         * means the call is dead and must be ended locally.
+         */
+        /** Audio media status and rtcp rx/tx packet counts, or null if pjsua is busy. */
+        private fun probeAudioProgress(): Triple<Boolean, Long, Long>? = runCatching {
+            PjsipRuntime.withEndpoint {
+                val ci = getInfo()
+                val active = (0 until ci.media.size).any { i ->
+                    ci.media[i].type == pjmedia_type.PJMEDIA_TYPE_AUDIO &&
+                        ci.media[i].status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE
+                }
+                val rtcp = getStreamStat(0L).rtcp
+                Triple(active, rtcp.rxStat.pkt, rtcp.txStat.pkt)
+            }
+        }.getOrNull()
+
+        internal fun probeVideoProgress(): Pair<Long, Long>? = runCatching {
+            PjsipRuntime.withEndpoint {
+                val ci = getInfo()
+                val vIdx = (0 until ci.media.size).firstOrNull { idx ->
+                    val m = ci.media[idx]
+                    m.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
+                        m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE
+                } ?: return@withEndpoint null
+                val rtcp = getStreamStat(vIdx.toLong()).rtcp
+                rtcp.rxStat.pkt to rtcp.txStat.pkt
+            }
+        }.getOrNull()
+
+        /**
+         * Ends a call that pjsua cannot end itself: its SIP transport went away
+         * while inbound RTP also stopped. Also recovers if active unmuted audio
+         * TX stops advancing. The decision logic lives in [DeadCallDetector] and
+         * [AudioTxStallDetector] so it can be unit tested; this only samples pjsua.
+         */
+        private fun armMediaStallWatchdog() {
+            if (mediaStallWatchdog?.isActive == true) return
+            mediaStallWatchdog = scope.launch {
+                val detector = DeadCallDetector()
+                val txStallDetector = AudioTxStallDetector()
+                var dropLogged = false
+                while (isActive) {
+                    delay(2_000L)
+                    if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) break
+                    val nowMs = System.currentTimeMillis()
+                    val dropAt = PjsipRuntime.lastTransportDropAtMs
+                    val droppedHere =
+                        if (dropAt > 0L && transportMatches(PjsipRuntime.lastTransportDropType)) dropAt else 0L
+                    if (droppedHere > 0L && !dropLogged) {
+                        dropLogged = true
+                        Log.w("JioCall", "PJSIP transport dropped during ${sipCall.remoteNumber}; watching RTP")
+                    }
+                    val probe = probeAudioProgress()
+                    val dead = detector.observe(
+                        nowMs = nowMs,
+                        callActive = sipCall.state == CallState.ACTIVE,
+                        onHold = sipCall.onHold,
+                        audioActive = probe?.first == true,
+                        transportDropAtMs = droppedHere,
+                        callStartedAtMs = sipCall.startedAt,
+                        rxPackets = probe?.second ?: 0L,
+                    )
+                    if (dead) {
+                        Log.w(
+                            "JioCall",
+                            "PJSIP dead call (transport dropped, no inbound RTP) on ${sipCall.remoteNumber}; " +
+                                "ending call",
+                        )
+                        runCatching { hangupInternal(decline = false, reason = "Call ended · network lost") }
+                        ensureHealthyRegistration(forceProbe = true)
+                        break
+                    }
+                    val txStalled = txStallDetector.observe(
+                        nowMs = nowMs,
+                        callActive = sipCall.state == CallState.ACTIVE,
+                        onHold = sipCall.onHold,
+                        muted = sipCall.muted,
+                        audioActive = probe?.first == true,
+                        txPackets = probe?.third ?: 0L,
+                    )
+                    if (txStalled) {
+                        Log.w(
+                            "JioCall",
+                            "PJSIP audio TX stalled (tx=${probe?.third}) on ${sipCall.remoteNumber}; " +
+                                "reopening sound device",
+                        )
+                        scope.launch {
+                            PjsipRuntime.withEndpoint { ep ->
+                                ensureAudioControllerReady()
+                                reopenSoundDeviceLocked(ep)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun transportMatches(reportedType: String): Boolean {
+            if (reportedType.isBlank()) return true
+            val expected = when (account.transport) {
+                Transport.TLS -> "tls"
+                Transport.TCP -> "tcp"
+                Transport.UDP -> "udp"
+            }
+            return reportedType.contains(expected, ignoreCase = true)
+        }
+
         fun hangupInternal(decline: Boolean, reason: String) {
             if (decline) {
                 sipCall.declinedByUser = true
             }
-            PjsipRuntime.withEndpoint {
-                runCatching {
-                    val prm = CallOpParam(true).apply {
-                        if (decline) statusCode = pjsip_status_code.PJSIP_SC_DECLINE
+            if (runCatching { id }.getOrDefault(-1) >= 0) {
+                PjsipRuntime.withEndpoint {
+                    runCatching {
+                        val prm = CallOpParam(true).apply {
+                            if (decline) statusCode = pjsip_status_code.PJSIP_SC_DECLINE
+                        }
+                        hangup(prm)
                     }
-                    hangup(prm)
                 }
             }
             markEnded(CallState.ENDED, reason)
@@ -1525,7 +2234,10 @@ internal class PjsipAccountSession(
         @Synchronized
         fun markEnded(targetState: CallState, reason: String) {
             if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return
+            mediaStallWatchdog?.cancel()
+            mediaStallWatchdog = null
             sipCall.answering = false
+            sipCall.videoUpgradePendingByPeer = false
             sipCall.state = targetState
             sipCall.endedAt = System.currentTimeMillis()
             if (sipCall.error == null) sipCall.error = reason
@@ -1535,7 +2247,11 @@ internal class PjsipAccountSession(
                 sipCall.recordingPath = if (f != null && f.exists() && f.length() > 44) f.absolutePath else ""
             }
             pauseAudioRouting()
+            videoController?.release()
             calls.remove(sipCall.callId)
+            if (calls.isEmpty()) {
+                org.pjsip.PjCamera2.SetCameraPaused(false)
+            }
             notifyCallUpdate(sipCall)
             scope.launch {
                 delay(500L)
@@ -1544,6 +2260,661 @@ internal class PjsipAccountSession(
             if (pendingReconnectAfterCall && !hasLiveCall() && account.enabled) {
                 pendingReconnectAfterCall = false
                 start()
+            }
+        }
+
+        private fun syncVideoMediaLocked(ci: CallInfo) {
+            var hasVideoLine = false
+            var hasActiveVideoSlot = false
+            var rawSending = false
+            var anyReceiving = false
+            var remoteWinId = -1
+            var capDevId = -1
+            val mediaVec = ci.media
+            for (i in 0 until mediaVec.size) {
+                val m = mediaVec[i]
+                if (m.type != pjmedia_type.PJMEDIA_TYPE_VIDEO) continue
+                hasVideoLine = true
+                val st = m.status
+                val dir = m.dir
+                if (st == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+                    st == pjsua_call_media_status.PJSUA_CALL_MEDIA_LOCAL_HOLD ||
+                    st == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD
+                ) {
+                    hasActiveVideoSlot = true
+                }
+                if (st == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE) {
+                    if ((dir and pjmedia_dir.PJMEDIA_DIR_ENCODING) != 0) rawSending = true
+                    if ((dir and pjmedia_dir.PJMEDIA_DIR_DECODING) != 0) anyReceiving = true
+                    if (remoteWinId < 0 && m.videoIncomingWindowId >= 0) {
+                        remoteWinId = m.videoIncomingWindowId
+                    }
+                    if (capDevId < 0 && m.videoCapDev >= 0) {
+                        capDevId = m.videoCapDev
+                    }
+                }
+            }
+            val preserveDirectVideoDuringSetup = sipCall.outgoing &&
+                sipCall.offerVideoInInvite &&
+                sipCall.wantVideo &&
+                (!sipCall.answered || directVideoRecoveryInFlight)
+            if (hasVideoLine && !hasActiveVideoSlot && sipCall.answered && !preserveDirectVideoDuringSetup) {
+                peerUpgradedVideo = false
+                localCameraPaused = true
+                sipCall.videoRefused = true
+                sipCall.wantVideo = false
+                sipCall.cameraOn = false
+                sipCall.videoUpgradePendingByPeer = false
+            }
+            if (hasActiveVideoSlot) {
+                directVideoRecoveryInFlight = false
+                earlyVideoDroppedBeforeConfirm = false
+                sipCall.videoRefused = false
+            }
+            if (peerUpgradedVideo && hasActiveVideoSlot) {
+                peerUpgradedVideo = false
+                localCameraPaused = true
+                if (rawSending) {
+                    scope.launch { applyCameraState() }
+                }
+            }
+            // PJSUA_CALL_VID_STRM_STOP_TRANSMIT leaves m.dir containing ENCODING, so preserve
+            // our explicit local pause state instead of letting syncVideoMediaLocked flip cameraOn back.
+            val actuallySending = hasActiveVideoSlot && rawSending && !localCameraPaused
+            sipCall.videoActive = hasActiveVideoSlot
+            sipCall.videoSending = actuallySending
+            sipCall.videoReceiving = anyReceiving
+            sipCall.videoLinePresent = hasActiveVideoSlot || preserveDirectVideoDuringSetup
+            sipCall.cameraOn = actuallySending || preserveDirectVideoDuringSetup
+            Log.i(
+                "JioCall",
+                "PJSIP video media ${sipCall.remoteNumber}: line=$hasVideoLine active=$hasActiveVideoSlot " +
+                    "tx=$actuallySending(raw=$rawSending,paused=$localCameraPaused) rx=$anyReceiving win=$remoteWinId cap=$capDevId",
+            )
+            val ctrl = videoController ?: if (hasActiveVideoSlot || sipCall.wantVideo) {
+                PjsipVideoController(this).also {
+                    videoController = it
+                    sipCall.videoTarget = it
+                }
+            } else {
+                null
+            }
+            ctrl?.updateNativeMedia(
+                remoteWinId = if (anyReceiving) remoteWinId else -1,
+                capDev = if (actuallySending) capDevId else -1,
+            )
+            notifyCallUpdate(sipCall)
+        }
+
+        private fun recoverDirectVideoAfterConfirm() {
+            scope.launch {
+                delay(250L)
+                var sentReinvite = false
+                cameraMutex.withLock {
+                    if (calls[sipCall.callId] == null ||
+                        sipCall.state == CallState.ENDED ||
+                        sipCall.state == CallState.FAILED ||
+                        sipCall.videoActive ||
+                        !directVideoRecoveryInFlight
+                    ) {
+                        directVideoRecoveryInFlight = false
+                        return@withLock
+                    }
+                    localCameraPaused = false
+                    org.pjsip.PjCamera2.SetCameraPaused(false)
+                    val capDev = PjsipRuntime.defaultCaptureDevId
+                    for (attempt in 0..3) {
+                        if (calls[sipCall.callId] == null ||
+                            sipCall.state == CallState.ENDED ||
+                            sipCall.state == CallState.FAILED ||
+                            sipCall.videoActive ||
+                            !directVideoRecoveryInFlight
+                        ) {
+                            return@withLock
+                        }
+                        var errMsg: String? = null
+                        val attempted = PjsipRuntime.withEndpoint {
+                            val ci = runCatching { getInfo() }.getOrNull() ?: return@withEndpoint false
+                            var activeIdx = -1
+                            var inactiveIdx = -1
+                            for (i in 0 until ci.media.size) {
+                                val m = ci.media[i]
+                                if (m.type == pjmedia_type.PJMEDIA_TYPE_VIDEO) {
+                                    if (m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+                                        m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_LOCAL_HOLD ||
+                                        m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD
+                                    ) {
+                                        activeIdx = i
+                                        break
+                                    } else if (inactiveIdx < 0) {
+                                        inactiveIdx = i
+                                    }
+                                }
+                            }
+                            if (activeIdx >= 0) {
+                                sentReinvite = true
+                                return@withEndpoint true
+                            }
+                            val param = CallVidSetStreamParam().apply {
+                                if (capDev >= 0) this.capDev = capDev
+                                dir = pjmedia_dir.PJMEDIA_DIR_ENCODING_DECODING
+                            }
+                            runCatching {
+                                if (inactiveIdx >= 0) {
+                                    param.medIdx = inactiveIdx
+                                    vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_CHANGE_DIR, param)
+                                } else {
+                                    vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_ADD, param)
+                                }
+                                true
+                            }.onFailure { err ->
+                                errMsg = err.message.orEmpty()
+                            }.getOrDefault(false)
+                        } ?: false
+                        if (attempted) {
+                            sentReinvite = true
+                            break
+                        }
+                        val retryable = errMsg.orEmpty().let { msg ->
+                            msg.contains("PJ_EINVALIDOP", ignoreCase = true) ||
+                                msg.contains("70013") ||
+                                msg.contains("PJSIP_EBUSY", ignoreCase = true) ||
+                                msg.contains("171001")
+                        }
+                        if (!retryable || attempt == 3) break
+                        delay(250L)
+                    }
+                    if (!sentReinvite) {
+                        Log.w("JioCall", "PJSIP direct video recovery failed to send re-INVITE; falling back to audio")
+                        directVideoRecoveryInFlight = false
+                        PjsipRuntime.withEndpoint {
+                            if (id >= 0) syncVideoMediaLocked(getInfo())
+                        }
+                    }
+                }
+                if (sentReinvite) {
+                    delay(3_500L)
+                    if (directVideoRecoveryInFlight &&
+                        !sipCall.videoActive &&
+                        sipCall.state != CallState.ENDED &&
+                        sipCall.state != CallState.FAILED
+                    ) {
+                        Log.w("JioCall", "PJSIP direct video recovery timed out; falling back to audio")
+                        directVideoRecoveryInFlight = false
+                        PjsipRuntime.withEndpoint {
+                            if (id >= 0) syncVideoMediaLocked(getInfo())
+                        }
+                    }
+                }
+            }
+        }
+
+        suspend fun applyCameraState() {
+            cameraMutex.withLock {
+                val wantOn = !localCameraPaused
+                var failedOn = false
+                org.pjsip.PjCamera2.SetCameraPaused(!wantOn)
+                if (!wantOn) {
+                    videoController?.stopPreviewSync()
+                    // Give PjCamera2's slate ticker a moment to emit its first Camera-off I420 frame
+                    // before forcing an IDR keyframe so the peer switches immediately without black flash.
+                    delay(120L)
+                }
+                PjsipRuntime.withEndpoint {
+                    val ci = runCatching { getInfo() }.getOrNull() ?: return@withEndpoint
+                    var activeVideoIdx = -1
+                    var inactiveVideoIdx = -1
+                    var activeVideoDir = pjmedia_dir.PJMEDIA_DIR_NONE
+                    for (i in 0 until ci.media.size) {
+                        val m = ci.media[i]
+                        if (m.type == pjmedia_type.PJMEDIA_TYPE_VIDEO) {
+                            if (m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_ACTIVE ||
+                                m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_LOCAL_HOLD ||
+                                m.status == pjsua_call_media_status.PJSUA_CALL_MEDIA_REMOTE_HOLD
+                            ) {
+                                activeVideoIdx = i
+                                activeVideoDir = m.dir
+                                break
+                            } else if (inactiveVideoIdx < 0) {
+                                inactiveVideoIdx = i
+                            }
+                        }
+                    }
+                    val capDev = PjsipRuntime.defaultCaptureDevId
+                    runCatching {
+                        if (wantOn) {
+                            val param = CallVidSetStreamParam().apply {
+                                if (capDev >= 0) this.capDev = capDev
+                            }
+                            when {
+                                activeVideoIdx >= 0 && (activeVideoDir and pjmedia_dir.PJMEDIA_DIR_ENCODING) != 0 -> {
+                                    param.medIdx = activeVideoIdx
+                                    vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_START_TRANSMIT, param)
+                                    val kfParam = CallVidSetStreamParam().apply { medIdx = activeVideoIdx }
+                                    runCatching {
+                                        vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_SEND_KEYFRAME, kfParam)
+                                    }
+                                }
+                                activeVideoIdx >= 0 -> {
+                                    param.medIdx = activeVideoIdx
+                                    param.dir = pjmedia_dir.PJMEDIA_DIR_ENCODING_DECODING
+                                    vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_CHANGE_DIR, param)
+                                }
+                                inactiveVideoIdx >= 0 -> {
+                                    param.medIdx = inactiveVideoIdx
+                                    param.dir = pjmedia_dir.PJMEDIA_DIR_ENCODING_DECODING
+                                    vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_CHANGE_DIR, param)
+                                }
+                                else -> {
+                                    param.dir = pjmedia_dir.PJMEDIA_DIR_ENCODING_DECODING
+                                    vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_ADD, param)
+                                }
+                            }
+                        } else if (activeVideoIdx >= 0) {
+                            // Never call STOP_TRANSMIT: Jio IMS drops video calls on RTP silence.
+                            // Keep transmitting continuously (PjCamera2 now emits the Camera-off slate)
+                            // and immediately send a keyframe so the peer displays the Camera-off slate.
+                            if ((activeVideoDir and pjmedia_dir.PJMEDIA_DIR_ENCODING) == 0) {
+                                val param = CallVidSetStreamParam().apply {
+                                    medIdx = activeVideoIdx
+                                    dir = pjmedia_dir.PJMEDIA_DIR_ENCODING_DECODING
+                                    if (capDev >= 0) this.capDev = capDev
+                                }
+                                vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_CHANGE_DIR, param)
+                            } else {
+                                val kfParam = CallVidSetStreamParam().apply { medIdx = activeVideoIdx }
+                                runCatching {
+                                    vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_SEND_KEYFRAME, kfParam)
+                                }
+                            }
+                        }
+                    }.onFailure { err ->
+                        Log.w("JioCall", "PJSIP setCamera($wantOn) failed: ${err.message}")
+                        if (wantOn && !localCameraPaused) {
+                            failedOn = true
+                        }
+                    }
+                    if (failedOn) {
+                        localCameraPaused = true
+                        sipCall.cameraOn = false
+                        sipCall.wantVideo = sipCall.videoActive
+                    }
+                    runCatching { syncVideoMediaLocked(getInfo()) }
+                }
+            }
+        }
+
+        suspend fun disableVideoStream() {
+            cameraMutex.withLock {
+                peerUpgradedVideo = false
+                localCameraPaused = true
+                org.pjsip.PjCamera2.SetCameraPaused(true)
+                videoController?.stopPreviewSync()
+                PjsipRuntime.withEndpoint {
+                    val ci = runCatching { getInfo() }.getOrNull() ?: return@withEndpoint
+                    val vidIndices = (0 until ci.media.size).filter { i ->
+                        val m = ci.media[i]
+                        m.type == pjmedia_type.PJMEDIA_TYPE_VIDEO &&
+                            m.status != pjsua_call_media_status.PJSUA_CALL_MEDIA_NONE &&
+                            m.status != pjsua_call_media_status.PJSUA_CALL_MEDIA_ERROR
+                    }
+                    vidIndices.forEach { idx ->
+                        val param = CallVidSetStreamParam().apply { medIdx = idx }
+                        runCatching {
+                            vidSetStream(pjsua_call_vid_strm_op.PJSUA_CALL_VID_STRM_REMOVE, param)
+                        }.onFailure { err ->
+                            Log.w("JioCall", "PJSIP disableVideo(idx=$idx) failed: ${err.message}")
+                        }
+                    }
+                    runCatching { syncVideoMediaLocked(getInfo()) }
+                }
+            }
+        }
+    }
+
+    private inner class PjsipVideoController(
+        @Suppress("unused") private val callHandle: PjCallHandle,
+    ) : VideoSurfaceTarget {
+        private val _previewAspectState = MutableStateFlow(3f / 4f)
+        private val _remoteAspectState = MutableStateFlow(3f / 4f)
+        override val previewAspectState: StateFlow<Float> = _previewAspectState.asStateFlow()
+        override val remoteAspectState: StateFlow<Float> = _remoteAspectState.asStateFlow()
+        override val previewAspect: Float get() = _previewAspectState.value
+        override val remoteAspect: Float get() = _remoteAspectState.value
+
+        private val vLock = Any()
+        private val applyLock = Any()
+        private var remoteSurface: Surface? = null
+        private var previewSurface: Surface? = null
+        private var remoteWinId: Int = -1
+        private var previewCapDev: Int = -1
+        private var activeRemoteWindow: VideoWindow? = null
+        private var activePreview: VideoPreview? = null
+        private var attachedRemoteWinId: Int = -1
+        private var attachedPreviewCapDev: Int = -1
+        private var attachedRemoteSurface: Surface? = null
+        private var attachedPreviewSurface: Surface? = null
+        private var released = false
+
+        override fun setRemoteSurface(surface: Surface?) {
+            synchronized(vLock) {
+                if (released) return
+                remoteSurface = surface
+            }
+            if (surface == null) {
+                applyRemoteSurface()
+            } else {
+                scope.launch { applyRemoteSurface() }
+            }
+        }
+
+        override fun clearRemoteSurface(surface: Surface) {
+            val shouldDetach = synchronized(vLock) {
+                if (released || remoteSurface !== surface) return
+                remoteSurface = null
+                true
+            }
+            if (shouldDetach) applyRemoteSurface()
+        }
+
+        override fun setPreviewSurface(surface: Surface?) {
+            synchronized(vLock) {
+                if (released) return
+                previewSurface = surface
+            }
+            if (surface == null) {
+                applyPreviewSurface()
+            } else {
+                scope.launch { applyPreviewSurface() }
+            }
+        }
+
+        override fun clearPreviewSurface(surface: Surface) {
+            val shouldDetach = synchronized(vLock) {
+                if (released || previewSurface !== surface) return
+                previewSurface = null
+                true
+            }
+            if (shouldDetach) applyPreviewSurface()
+        }
+
+        fun updateNativeMedia(remoteWinId: Int, capDev: Int) {
+            synchronized(vLock) {
+                if (released) return
+                this.remoteWinId = remoteWinId
+                this.previewCapDev = capDev
+            }
+            scope.launch {
+                applyRemoteSurface()
+                applyPreviewSurface()
+            }
+        }
+
+        fun stopPreview() {
+            synchronized(vLock) {
+                previewCapDev = -1
+            }
+            scope.launch { applyPreviewSurface() }
+        }
+
+        fun stopPreviewSync() {
+            synchronized(vLock) {
+                previewCapDev = -1
+            }
+            applyPreviewSurface()
+        }
+
+        fun refreshWindowAspectsAsync() {
+            if (released) return
+            scope.launch {
+                refreshWindowAspects()
+                // OpenGL renderer port updates ~200ms after vstdec FMT_CHANGED; re-sample cleanly.
+                delay(300L)
+                refreshWindowAspects()
+            }
+        }
+
+        private fun updateAspectFromSize(
+            size: MediaSize?,
+            target: MutableStateFlow<Float>,
+            label: String,
+            ignorePlaceholderSquare: Boolean = false,
+        ) {
+            val w = size?.w?.toFloat() ?: return
+            val h = size.h.toFloat()
+            if (w <= 0f || h <= 0f) return
+            if (ignorePlaceholderSquare && w == 656f && h == 656f) return
+            val ratio = (w / h).coerceIn(0.25f, 4f)
+            if (kotlin.math.abs(target.value - ratio) > 0.01f) {
+                target.value = ratio
+                Log.i(
+                    "JioCall",
+                    "PJSIP $label aspect updated: ${w.toInt()}x${h.toInt()} (${"%.3f".format(Locale.US, ratio)})",
+                )
+            }
+        }
+
+        fun refreshWindowAspectsLocked() {
+            val curWin: VideoWindow?
+            val curPrev: VideoPreview?
+            synchronized(vLock) {
+                if (released) return
+                curWin = activeRemoteWindow
+                curPrev = activePreview
+            }
+            if (curWin != null) {
+                updateAspectFromSize(
+                    runCatching { curWin.info.size }.getOrNull(),
+                    _remoteAspectState,
+                    "remote",
+                    ignorePlaceholderSquare = true,
+                )
+            }
+            if (curPrev != null) {
+                updateAspectFromSize(
+                    runCatching { curPrev.videoWindow.info.size }.getOrNull(),
+                    _previewAspectState,
+                    "preview",
+                )
+            }
+        }
+
+        fun refreshWindowAspectsOnceAsync() {
+            if (released) return
+            scope.launch {
+                refreshWindowAspects()
+            }
+        }
+
+        private fun refreshWindowAspects() {
+            synchronized(applyLock) {
+                val hasTargets = synchronized(vLock) {
+                    !released && (activeRemoteWindow != null || activePreview != null)
+                }
+                if (!hasTargets) return
+                PjsipRuntime.withEndpoint {
+                    refreshWindowAspectsLocked()
+                }
+            }
+        }
+
+        private fun clearWindowSafely(win: VideoWindow?) {
+            if (win == null) return
+            if (runCatching { win.info }.isSuccess) {
+                val clearWh = WindowHandle().apply { setWindow(null) }
+                val clearWnd = VideoWindowHandle().apply { handle = clearWh }
+                runCatching { win.setWindow(clearWnd) }
+            }
+        }
+
+        private fun disposeRemoteWindow(win: VideoWindow?, clearHandle: Boolean) {
+            if (win == null) return
+            if (clearHandle) clearWindowSafely(win)
+            runCatching { win.delete() }
+        }
+
+        private fun disposePreview(prev: VideoPreview?, clearHandle: Boolean) {
+            if (prev == null) return
+            if (clearHandle) clearWindowSafely(runCatching { prev.videoWindow }.getOrNull())
+            runCatching { prev.stop() }
+            runCatching { prev.delete() }
+        }
+
+        private fun applyRemoteSurface() {
+            synchronized(applyLock) {
+                val winId: Int
+                val surface: Surface?
+                val oldWin: VideoWindow?
+                val oldWinId: Int
+                val oldAttached: Surface?
+                synchronized(vLock) {
+                    if (released) return
+                    winId = remoteWinId
+                    surface = remoteSurface
+                    oldWin = activeRemoteWindow
+                    oldWinId = attachedRemoteWinId
+                    oldAttached = attachedRemoteSurface
+                    if (winId >= 0 && surface != null && oldAttached === surface && oldWin != null && oldWinId == winId) {
+                        return
+                    }
+                    activeRemoteWindow = null
+                    attachedRemoteWinId = -1
+                    attachedRemoteSurface = null
+                }
+                if (winId < 0 || surface == null || !surface.isValid) {
+                    if (oldWin != null) {
+                        PjsipRuntime.withEndpoint {
+                            disposeRemoteWindow(oldWin, clearHandle = winId >= 0 && oldWinId == winId && oldAttached != null)
+                        }
+                    }
+                    return
+                }
+                PjsipRuntime.withEndpoint {
+                    disposeRemoteWindow(oldWin, clearHandle = oldWinId >= 0)
+                    val vw = VideoWindow(winId)
+                    val wh = WindowHandle().apply { setWindow(surface) }
+                    val wnd = VideoWindowHandle().apply { handle = wh }
+                    try {
+                        vw.setWindow(wnd)
+                        var keep = false
+                        synchronized(vLock) {
+                            if (!released && remoteWinId == winId && remoteSurface === surface) {
+                                activeRemoteWindow = vw
+                                attachedRemoteWinId = winId
+                                attachedRemoteSurface = surface
+                                keep = true
+                            }
+                        }
+                        if (!keep) {
+                            disposeRemoteWindow(vw, clearHandle = true)
+                        } else {
+                            updateAspectFromSize(
+                                runCatching { vw.info.size }.getOrNull(),
+                                _remoteAspectState,
+                                "remote",
+                                ignorePlaceholderSquare = true,
+                            )
+                            Log.i("JioCall", "PJSIP attached remote video winId=$winId")
+                        }
+                    } catch (err: Throwable) {
+                        Log.w("JioCall", "PJSIP remote video setWindow($winId) failed: ${err.message}")
+                        runCatching { vw.delete() }
+                    }
+                }
+            }
+        }
+
+        private fun applyPreviewSurface() {
+            synchronized(applyLock) {
+                val capDev: Int
+                val surface: Surface?
+                val oldPrev: VideoPreview?
+                val oldAttached: Surface?
+                val oldCapDev: Int
+                synchronized(vLock) {
+                    if (released) return
+                    capDev = previewCapDev
+                    surface = previewSurface
+                    oldPrev = activePreview
+                    oldAttached = attachedPreviewSurface
+                    oldCapDev = attachedPreviewCapDev
+                    if (capDev >= 0 && surface != null && oldAttached === surface && oldPrev != null && oldCapDev == capDev) {
+                        return
+                    }
+                    activePreview = null
+                    attachedPreviewCapDev = -1
+                    attachedPreviewSurface = null
+                }
+                if (capDev < 0 || surface == null || !surface.isValid) {
+                    if (oldPrev != null) {
+                        PjsipRuntime.withEndpoint {
+                            disposePreview(oldPrev, clearHandle = capDev >= 0)
+                        }
+                    }
+                    return
+                }
+                PjsipRuntime.withEndpoint {
+                    disposePreview(oldPrev, clearHandle = oldCapDev >= 0)
+                    val vp = VideoPreview(capDev)
+                    val wh = WindowHandle().apply { setWindow(surface) }
+                    val wnd = VideoWindowHandle().apply { handle = wh }
+                    val prm = VideoPreviewOpParam().apply {
+                        rendId = PjsipRuntime.defaultRenderDevId
+                        show = true
+                        window = wnd
+                    }
+                    try {
+                        vp.start(prm)
+                        runCatching { vp.videoWindow.setWindow(wnd) }
+                        var keep = false
+                        synchronized(vLock) {
+                            if (!released && previewCapDev == capDev && previewSurface === surface) {
+                                activePreview = vp
+                                attachedPreviewCapDev = capDev
+                                attachedPreviewSurface = surface
+                                keep = true
+                            }
+                        }
+                        if (!keep) {
+                            disposePreview(vp, clearHandle = true)
+                        } else {
+                            updateAspectFromSize(
+                                runCatching { vp.videoWindow.info.size }.getOrNull(),
+                                _previewAspectState,
+                                "preview",
+                            )
+                            Log.i("JioCall", "PJSIP started local preview capDev=$capDev")
+                        }
+                    } catch (err: Throwable) {
+                        Log.w("JioCall", "PJSIP preview start($capDev) failed: ${err.message}")
+                        runCatching { vp.delete() }
+                    }
+                }
+            }
+        }
+
+        fun release() {
+            val oldWin: VideoWindow?
+            val oldPrev: VideoPreview?
+            synchronized(vLock) {
+                if (released) return
+                released = true
+                remoteSurface = null
+                previewSurface = null
+                attachedRemoteWinId = -1
+                attachedPreviewCapDev = -1
+                attachedRemoteSurface = null
+                attachedPreviewSurface = null
+                oldWin = activeRemoteWindow
+                activeRemoteWindow = null
+                oldPrev = activePreview
+                activePreview = null
+            }
+            synchronized(applyLock) {
+                PjsipRuntime.withEndpoint {
+                    disposeRemoteWindow(oldWin, clearHandle = true)
+                    disposePreview(oldPrev, clearHandle = true)
+                }
             }
         }
     }

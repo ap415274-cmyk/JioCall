@@ -36,7 +36,7 @@
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.7-release.apk`](releases/JioCall-v1.7-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.8-release.apk`](releases/JioCall-v1.8-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -84,6 +84,11 @@
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dynamic-color [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), ongoing-call banner, proximity wake lock, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.8
+- **Full Native Video Calling (`PJSIP` + `PjCamera2`)**: Direct outgoing video calls (long-press **Call**), incoming video call answer with video or audio-only, mid-call camera upgrade and peer video-upgrade banner, upright front/back Camera2 rotation & aspect matching, and continuous `Camera off` slate video streaming with keyframe sync so IMS calls stay connected when turning camera off.
+- **Jio IMS Video Interoperability**: Automatic voice redial with call-screen notice when the destination rejects initial video offers (`488`/`415`/`580`/`606`), clean handling of cancelled fallbacks, and automatic post-`200 OK` video stream recovery when Jio ISBC tears down early-media video in an `UPDATE` before answer.
+- **Expanded Verification**: Added unit and native PJSIP instrumented tests covering Jio early `UPDATE` recovery, `488` voice redial cancellation, peer mid-call video upgrades, and camera pause/resume RTP flow.
 
 ### What's New in v1.7
 - **Call Forwarding (`302`) & Decline (`603`) Fixes**: Fixed PJSIP `302 Moved Temporarily` responses so the forwarding `Contact:` target URI is actually transmitted (via `Call.answer(302)` + `SipTxOption`), switched user call declines to `603 Decline`, and prevented declined calls from being logged as missed.

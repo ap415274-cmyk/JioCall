@@ -116,6 +116,9 @@ internal class SipTransport(
         return outbox.offer(text)
     }
 
+    /** Frames waiting for the write thread; tests check pongs and keep-alives with it. */
+    internal fun pendingOutbound(): List<String> = outbox.toList()
+
     /** Waits (bounded) for queued messages to reach the socket. */
     fun drain(timeoutMillis: Long = 2_000) {
         val deadline = System.currentTimeMillis() + timeoutMillis
@@ -176,10 +179,22 @@ internal class SipTransport(
         }
     }
 
+    /**
+     * RFC 5626 §4.4.1: a CRLF keep-alive ping has to be answered with a CRLF
+     * pong. pjsua does this for RusTone; without it the operator's SBC sees a
+     * silent peer and closes the connection after a few minutes, which takes the
+     * calls on it down too.
+     */
+    private fun sendPong() {
+        val queued = send("\r\n")
+        Log.d(TAG, "keepalive pong -> $host:$port (queued=$queued)")
+    }
+
     /** TCP and TLS keep the connection open; an idle socket needs traffic. */
     fun keepAlive() {
         if (transport == Transport.UDP) return
-        send("\r\n\r\n")
+        val queued = send("\r\n\r\n")
+        Log.d(TAG, "keepalive CRLF ping -> $host:$port (queued=$queued, rxIdleMs=${elapsedOrWallMs() - lastRxMs})")
     }
 
     private fun receiveDatagrams(socket: DatagramSocket) {
@@ -227,11 +242,15 @@ internal class SipTransport(
     internal fun deliverFramedBytes(rawData: ByteArray, size: Int, requireContentLength: Boolean): Int {
         var cursor = 0
         while (cursor < size) {
+            val beforeSkip = cursor
             while (cursor < size &&
                 (rawData[cursor] == '\r'.code.toByte() || rawData[cursor] == '\n'.code.toByte() || rawData[cursor] == ' '.code.toByte())
             ) {
                 cursor++
             }
+            // A double CRLF is a keep-alive ping and owes a single-CRLF pong;
+            // a single CRLF is itself a pong and must not be answered.
+            if (requireContentLength && cursor - beforeSkip >= 4) sendPong()
             if (cursor >= size) break
             val headerEnd = SipMessage.headerEnd(rawData, cursor).takeIf { it in cursor until size } ?: -1
             if (headerEnd < 0) {

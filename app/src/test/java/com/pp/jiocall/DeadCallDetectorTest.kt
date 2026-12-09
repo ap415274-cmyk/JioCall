@@ -1,0 +1,147 @@
+package com.pp.jiocall
+
+import com.pp.jiocall.sip.AudioTxStallDetector
+import com.pp.jiocall.sip.DeadCallDetector
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The dead-call watchdog must only ever end a call that is provably dead:
+ * a transport drop during the call plus inbound RTP stopping. Every case
+ * where the call is still healthy must stay untouched.
+ */
+class DeadCallDetectorTest {
+
+    private val callStart = 1_000L
+
+    private fun DeadCallDetector.feed(
+        nowMs: Long,
+        rxPackets: Long,
+        dropAtMs: Long = 5_000L,
+        active: Boolean = true,
+        hold: Boolean = false,
+        audio: Boolean = true,
+    ): Boolean = observe(
+        nowMs = nowMs,
+        callActive = active,
+        onHold = hold,
+        audioActive = audio,
+        transportDropAtMs = dropAtMs,
+        callStartedAtMs = callStart,
+        rxPackets = rxPackets,
+    )
+
+    @Test
+    fun `transport drop with stalled RTP ends the call after the silent limit`() {
+        val detector = DeadCallDetector()
+
+        // Drop seen at 5s: latched, not ended yet.
+        assertFalse(detector.feed(5_000, rxPackets = 10))
+
+        // RTP frozen at 10 packets; every tick before 25s stays alive.
+        for (t in 7_000L..23_000L step 2_000L) {
+            assertFalse("must not end at ${t}ms", detector.feed(t, rxPackets = 10))
+        }
+
+        // 20s of silence after the drop: dead.
+        assertTrue(detector.feed(25_000, rxPackets = 10))
+    }
+
+    @Test
+    fun `RTP still flowing after a drop never ends the call`() {
+        val detector = DeadCallDetector()
+        var rx = 10L
+        for (t in 5_000L..125_000L step 2_000L) {
+            assertFalse("must not end at ${t}ms", detector.feed(t, rxPackets = rx))
+            rx += 100
+        }
+    }
+
+    @Test
+    fun `a held call is never ended even with no RTP`() {
+        val detector = DeadCallDetector()
+        for (t in 5_000L..125_000L step 2_000L) {
+            assertFalse(detector.feed(t, rxPackets = 10, hold = true))
+        }
+    }
+
+    @Test
+    fun `silence without a transport drop never ends the call`() {
+        val detector = DeadCallDetector()
+        for (t in 0L..120_000L step 2_000L) {
+            assertFalse(
+                "silence alone must never end a call (${t}ms)",
+                detector.feed(t, rxPackets = 0, dropAtMs = 0L),
+            )
+        }
+    }
+
+    @Test
+    fun `a transport drop from before the call is ignored`() {
+        val detector = DeadCallDetector()
+        for (t in 5_000L..125_000L step 2_000L) {
+            assertFalse(detector.feed(t, rxPackets = 10, dropAtMs = callStart - 500))
+        }
+    }
+
+    @Test
+    fun `RTP resuming restarts the stall clock`() {
+        val detector = DeadCallDetector()
+        assertFalse(detector.feed(5_000, rxPackets = 10))
+
+        // 18s of silence, still inside the limit.
+        for (t in 7_000L..23_000L step 2_000L) {
+            assertFalse(detector.feed(t, rxPackets = 10))
+        }
+
+        // RTP comes back: progress restarts.
+        assertFalse(detector.feed(25_000, rxPackets = 20))
+        for (t in 27_000L..43_000L step 2_000L) {
+            assertFalse("must not end at ${t}ms", detector.feed(t, rxPackets = 20))
+        }
+
+        // 20s after the last progress again: dead.
+        assertTrue(detector.feed(45_000, rxPackets = 20))
+    }
+
+    @Test
+    fun `an inactive call is never ended by the detector`() {
+        val detector = DeadCallDetector()
+        for (t in 5_000L..125_000L step 2_000L) {
+            assertFalse(detector.feed(t, rxPackets = 10, active = false))
+        }
+    }
+
+    @Test
+    fun `inactive audio media is treated as no evidence, not as death`() {
+        val detector = DeadCallDetector()
+        for (t in 5_000L..125_000L step 2_000L) {
+            assertFalse(detector.feed(t, rxPackets = 10, audio = false))
+        }
+    }
+
+    @Test
+    fun `tx stall triggers recovery once after stall limit when unmuted and active`() {
+        val detector = AudioTxStallDetector(stallLimitMs = 6_000L, recoveryCooldownMs = 10_000L)
+        assertFalse(detector.observe(1_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 100L))
+        assertFalse(detector.observe(5_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 100L))
+        assertTrue(detector.observe(7_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 100L))
+        // Cooldown suppresses immediate repeat until cooldown elapses
+        assertFalse(detector.observe(13_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 100L))
+        assertTrue(detector.observe(17_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 100L))
+    }
+
+    @Test
+    fun `muted or advancing tx never triggers stall recovery`() {
+        val detector = AudioTxStallDetector(stallLimitMs = 6_000L, recoveryCooldownMs = 10_000L)
+        for (t in 0L..30_000L step 2_000L) {
+            assertFalse(detector.observe(t, callActive = true, onHold = false, muted = true, audioActive = true, txPackets = 0L))
+        }
+        var tx = 1L
+        for (t in 32_000L..60_000L step 2_000L) {
+            assertFalse(detector.observe(t, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = tx))
+            tx += 50L
+        }
+    }
+}

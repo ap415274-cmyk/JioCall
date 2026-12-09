@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -79,6 +80,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         app.startBackgroundEngine()
+        viewModelScope.launch {
+            engine.notices.collect { _message.value = it }
+        }
         if (androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_CONTACTS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             app.importContactsIfNeeded()
         }
@@ -115,7 +119,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------------------------------------------------------------- calling
 
-    fun dial(number: String, preferredAccountId: Long? = null): String? {
+    fun dial(number: String, preferredAccountId: Long? = null, video: Boolean = false): String? {
         val enabledAccounts = accounts.value.filter { it.enabled }
         val accountId = enabledAccounts.firstOrNull { it.id == preferredAccountId }?.id
             ?: enabledAccounts.firstOrNull()?.id
@@ -123,7 +127,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _message.value = "Add an account first"
             return "Add an account first"
         }
-        val error = engine.dial(accountId, number)
+        val error = engine.dial(accountId, number, video)
         if (error != null) _message.value = error
         return error
     }
@@ -153,6 +157,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun answer() = engine.answer()
+
+    /** Answers an incoming call that offers video, with our camera on. */
+    fun answerWithVideo() = engine.answer(video = true)
+
+    /** Answers an incoming video call as audio-only (declining the video stream). */
+    fun answerAudioOnly() = engine.answer(video = false)
+
+    /** Camera on/off mid-call; on an audio call this adds video (re-INVITE). */
+    fun toggleCamera(): Boolean = engine.toggleCamera()
+
+    /** Dismisses the peer video-upgrade banner while continuing to watch peer video with camera off. */
+    fun dismissVideoUpgradePrompt() = engine.dismissVideoUpgradePrompt()
+
+    /** Switches back to audio-only when declining a peer's mid-call video upgrade. */
+    fun switchToAudioOnly(): Boolean = engine.switchToAudioOnly()
 
     fun answerWaiting() = engine.answerWaiting()
 

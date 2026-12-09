@@ -23,6 +23,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -80,7 +82,9 @@ import com.pp.jiocall.sip.CallSnapshot
 import com.pp.jiocall.sip.CallState
 import com.pp.jiocall.ui.components.ContactAvatar
 import com.pp.jiocall.ui.components.IncomingSlideControlBar
+import com.pp.jiocall.ui.components.LocalPreviewSurface
 import com.pp.jiocall.ui.components.OneUiIncomingAvatarHalo
+import com.pp.jiocall.ui.components.RemoteVideoSurface
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
@@ -98,15 +102,27 @@ private val DialpadKeys = listOf(
  * - Immersive gradient background
  * - Top bar with account badge and minimize action
  * - High-res Contact Avatar with pulse halo on incoming calls
- * - Responsive 2x3 in-call action grid (Mute, Keypad, Speaker, Hold, Record, HD Audio)
+ * - Responsive in-call action grid (Mute, Keypad, Speaker, Hold, Record)
  * - Large tactile Floating End Call / Answer / Decline buttons
  * - Dedicated sliding Keypad overlay that never clips or distorts the screen layout
  */
+internal fun shouldShowVideoCallScreen(call: CallSnapshot): Boolean =
+    !call.finished && (
+        (call.videoActive && call.answered) ||
+            (call.outgoing && (call.video || call.videoActive)) ||
+            (!call.outgoing && call.answering && (call.video || call.videoOffered || call.videoActive))
+        )
+
 @Composable
 fun CallScreen(
     call: CallSnapshot,
     speakerOn: Boolean,
     onAnswer: () -> Unit,
+    onAnswerVideo: () -> Unit = {},
+    onAnswerAudio: () -> Unit = {},
+    onToggleCamera: () -> Unit = {},
+    onSwitchToAudioOnly: () -> Unit = {},
+    onDismissVideoUpgrade: () -> Unit = {},
     onHangup: () -> Unit,
     onMute: () -> Unit,
     onHold: () -> Unit,
@@ -115,7 +131,6 @@ fun CallScreen(
     onSilence: () -> Unit = {},
     onDtmf: (Char) -> Unit,
     onMinimize: (() -> Unit)? = null,
-    onOpenContacts: (() -> Unit)? = null,
     secondaryCall: CallSnapshot? = null,
     onAnswerWaiting: () -> Unit = {},
     onDeclineWaiting: () -> Unit = {},
@@ -141,6 +156,28 @@ fun CallScreen(
     val isIncomingRinging = !call.outgoing && !call.answered && !call.answering && call.state == CallState.RINGING
     val isCallActive = call.answered && call.state == CallState.ACTIVE
     val showControls = call.answered || call.answering || (call.outgoing && (call.state == CallState.DIALING || call.state == CallState.RINGING))
+
+    // A connected video call takes over the whole screen (WhatsApp style) instead
+    // of sitting in a panel: the far end fills it, our camera is a corner preview.
+    // Direct outgoing video calls and answered incoming video calls enter it
+    // right away so they never flash the audio screen first.
+    val connectedVideo = call.videoTarget ?: call.videoMedia
+    if (connectedVideo != null && shouldShowVideoCallScreen(call)) {
+        VideoCallScreen(
+            call = call,
+            callerDisplayName = callerDisplayName,
+            photoUri = photoUri,
+            speakerOn = speakerOn,
+            onToggleCamera = onToggleCamera,
+            onSwitchToAudioOnly = onSwitchToAudioOnly,
+            onDismissVideoUpgrade = onDismissVideoUpgrade,
+            onMute = onMute,
+            onSpeaker = onSpeaker,
+            onHangup = onHangup,
+            onMinimize = onMinimize,
+        )
+        return
+    }
 
     val topGlowColor = when {
         isIncomingRinging -> Color(0x3234A853)
@@ -273,6 +310,87 @@ fun CallScreen(
                 }
 
                 Spacer(Modifier.size(42.dp))
+            }
+
+            // --- Live video: the far end fills the panel, our camera sits in the corner ---
+            val videoMedia = call.videoTarget ?: call.videoMedia
+            if (call.videoActive && videoMedia != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(200.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black)
+                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(20.dp)),
+                ) {
+                    if (call.videoReceiving) {
+                        RemoteVideoSurface(videoMedia, Modifier.fillMaxSize())
+                    } else {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Video paused",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                    if (call.cameraOn) {
+                        val previewAspect by videoMedia.previewAspectState.collectAsStateWithLifecycle()
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .width(88.dp)
+                                .aspectRatio(previewAspect.coerceIn(0.4f, 2.5f))
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xFF0B0B0B))
+                                .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(12.dp)),
+                        ) {
+                            LocalPreviewSurface(videoMedia, Modifier.fillMaxSize())
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0x66000000),
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onToggleCamera()
+                            },
+                    ) {
+                        Text(
+                            text = if (call.cameraOn) "Camera off" else "Camera on",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            } else if (call.answered && call.state == CallState.ACTIVE) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0x1FFFFFFF),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleCamera()
+                        },
+                ) {
+                    Text(
+                        text = "Turn on video",
+                        color = Color(0xFFE2E8F0),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
             }
 
             // Content sits lower on a ringing screen so the caller block and the answer
@@ -453,10 +571,6 @@ fun CallScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onRecord()
                         },
-                        onContacts = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            (onOpenContacts ?: onMinimize)?.invoke()
-                        },
                         onHangup = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onHangup()
@@ -485,9 +599,35 @@ fun CallScreen(
 
             if (isIncomingRinging) {
                 androidx.compose.runtime.key(call.callId) {
+                    // Incoming video calls answer with video via the main slide handle,
+                    // with a pill above it to decline video and answer audio-only.
+                    if (call.videoOffered) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color(0x28FFFFFF),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, Color(0x45FFFFFF)),
+                            modifier = Modifier
+                                .padding(bottom = 10.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onAnswerAudio()
+                                },
+                        ) {
+                            Text(
+                                text = "Answer audio only",
+                                color = Color(0xFFF1F5F9),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp),
+                            )
+                        }
+                    }
                     IncomingSlideControlBar(
                         onDecline = onHangup,
-                        onAnswer = onAnswer,
+                        onAnswer = {
+                            if (call.videoOffered) onAnswerVideo() else onAnswer()
+                        },
                         modifier = Modifier.padding(bottom = 18.dp),
                     )
                 }
@@ -716,7 +856,11 @@ private fun CallStatusRow(
         val statusText = when {
             call.state == CallState.DIALING -> "Calling…"
             call.state == CallState.RINGING && !call.outgoing && call.answering -> "Connecting…"
-            call.state == CallState.RINGING -> if (call.outgoing) "Ringing…" else "Incoming call"
+            call.state == CallState.RINGING -> when {
+                call.outgoing -> "Ringing…"
+                call.videoOffered -> "Incoming video call"
+                else -> "Incoming call"
+            }
             call.state == CallState.HELD -> "Call on hold"
             call.state == CallState.ACTIVE -> {
                 val m = elapsedSeconds / 60
@@ -766,7 +910,6 @@ private fun CallControlsGlassPanel(
     onSpeaker: () -> Unit,
     onHold: () -> Unit,
     onRecord: () -> Unit,
-    onContacts: () -> Unit,
     onHangup: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -831,7 +974,7 @@ private fun CallControlsGlassPanel(
 
             Spacer(Modifier.height(16.dp))
 
-            // Row 2: Hold | Record | Contacts
+            // Row 2: Hold | Record
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -853,12 +996,6 @@ private fun CallControlsGlassPanel(
                     activeColor = Color(0xFFD93025),
                     activeContentColor = Color.White,
                     onClick = onRecord,
-                )
-                CallActionButton(
-                    icon = painterResource(R.drawable.ic_person),
-                    label = "Contacts",
-                    active = false,
-                    onClick = onContacts,
                 )
             }
 

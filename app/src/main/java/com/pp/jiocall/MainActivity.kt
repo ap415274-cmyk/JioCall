@@ -129,6 +129,7 @@ class MainActivity : ComponentActivity() {
                 }
                 LaunchedEffect(Unit) {
                     val wanted = buildList {
+                        add(Manifest.permission.CAMERA)
                         add(Manifest.permission.RECORD_AUDIO)
                         add(Manifest.permission.READ_CONTACTS)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -415,7 +416,9 @@ private fun MainContent(
                     } else {
                         ScaffoldDefaults.contentWindowInsets
                     },
-                    snackbarHost = { SnackbarHost(snackbar) },
+                    snackbarHost = {
+                        if (!fullScreenDarkCall) SnackbarHost(snackbar)
+                    },
                     bottomBar = {
                         if ((call == null || isCallMinimized) && route == null) {
                             JioCallBottomNavigationBar(
@@ -447,6 +450,14 @@ private fun MainContent(
                         { number: String, accountId: Long? ->
                             dismissKeyboardAndFocus()
                             val err = viewModel.dial(number, accountId)
+                            onExternalNumberConsumed()
+                            err
+                        }
+                    }
+                    val dialVideoFromDialer = remember(viewModel, onExternalNumberConsumed) {
+                        { number: String, accountId: Long? ->
+                            dismissKeyboardAndFocus()
+                            val err = viewModel.dial(number, accountId, video = true)
                             onExternalNumberConsumed()
                             err
                         }
@@ -504,6 +515,7 @@ private fun MainContent(
                                     lastNumber = lastOutgoing,
                                     expandSignal = dialpadExpandSignal,
                                     onDial = dialFromDialer,
+                                    onDialVideo = dialVideoFromDialer,
                                     onDialVoicemail = dialVoicemail,
                                     onOpenAccounts = openAccounts,
                                     onOpenSettings = openSettings,
@@ -688,6 +700,11 @@ private fun MainContent(
                     call = currentCall,
                     speakerOn = speaker,
                     onAnswer = { viewModel.answer() },
+                    onAnswerVideo = { viewModel.answerWithVideo() },
+                    onAnswerAudio = { viewModel.answerAudioOnly() },
+                    onToggleCamera = { viewModel.toggleCamera() },
+                    onSwitchToAudioOnly = { viewModel.switchToAudioOnly() },
+                    onDismissVideoUpgrade = { viewModel.dismissVideoUpgradePrompt() },
                     onHangup = { viewModel.hangup() },
                     onMute = { viewModel.toggleMute() },
                     onHold = { viewModel.toggleHold() },
@@ -696,12 +713,6 @@ private fun MainContent(
                     onSilence = { viewModel.silenceRinger() },
                     onDtmf = { viewModel.sendDtmf(it) },
                     onMinimize = { isCallMinimized = true },
-                    onOpenContacts = {
-                        dismissKeyboardAndFocus()
-                        isCallMinimized = true
-                        route = null
-                        pagerScope.launch { pagerState.scrollToPage(2) }
-                    },
                     secondaryCall = secondaryCall,
                     onAnswerWaiting = { viewModel.answerWaiting() },
                     onDeclineWaiting = { viewModel.declineWaiting() },
@@ -710,6 +721,15 @@ private fun MainContent(
                     qualityFlow = viewModel.callQuality,
                 )
             }
+        }
+        if (fullScreenDarkCall) {
+            SnackbarHost(
+                hostState = snackbar,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 56.dp),
+            )
         }
     }
 

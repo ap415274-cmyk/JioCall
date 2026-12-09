@@ -108,12 +108,13 @@ class CallService : Service() {
             }.collect { (call, isSpeaker) ->
                 if (call != null && !call.finished) {
                     val callerName = call.name.ifEmpty { call.number.ifEmpty { "Call" } }
-                    if (!call.outgoing && call.state == com.pp.jiocall.sip.CallState.RINGING) {
-                        dispatchNotification(MODE_INCOMING, callerName, "Incoming call", 0L, false, false)
+                    if (shouldShowIncomingNotification(call)) {
+                        val incomingText = if (call.videoOffered) "Incoming video call" else "Incoming call"
+                        dispatchNotification(MODE_INCOMING, callerName, incomingText, 0L, false, false)
                     } else {
                         val baseText = when (call.state) {
                             com.pp.jiocall.sip.CallState.DIALING -> "Dialing…"
-                            com.pp.jiocall.sip.CallState.RINGING -> "Ringing…"
+                            com.pp.jiocall.sip.CallState.RINGING -> if (call.answering) "Connecting…" else "Ringing…"
                             com.pp.jiocall.sip.CallState.HELD -> if (call.recording) "On hold • REC" else "Call on hold"
                             com.pp.jiocall.sip.CallState.ACTIVE -> if (call.recording) "Ongoing call • REC" else "Ongoing call"
                             else -> "Call in progress"
@@ -320,7 +321,7 @@ class CallService : Service() {
         if (mode == MODE_INCOMING || mode == MODE_ONGOING) {
             val currentCall = app?.engine?.call?.value
             val stillValid = if (mode == MODE_INCOMING) {
-                currentCall != null && !currentCall.outgoing && currentCall.state == com.pp.jiocall.sip.CallState.RINGING
+                currentCall != null && shouldShowIncomingNotification(currentCall)
             } else {
                 currentCall != null && !currentCall.finished
             }
@@ -328,7 +329,7 @@ class CallService : Service() {
                 val shouldStay = app?.let {
                     it.store.loadSettings().backgroundService && it.store.loadAccounts().any { acc -> acc.enabled }
                 } == true
-                if (shouldStay && app != null) {
+                if (shouldStay) {
                     val (statusTitle, statusText) = resolveIdleStatus(app)
                     dispatchNotification(
                         MODE_STATUS,
@@ -429,15 +430,22 @@ class CallService : Service() {
                 ) == PackageManager.PERMISSION_GRANTED
                 // Use remoteMessaging for idle registration keepalive so Android 15+ BOOT_COMPLETED
                 // never blocks startup; promote to PHONE_CALL / MICROPHONE only for active calls.
-                val type = resolveForegroundType(mode, hasMicPermission, Build.VERSION.SDK_INT)
+                val type = resolveForegroundType(
+                    mode,
+                    hasMicPermission,
+                    Build.VERSION.SDK_INT,
+                    hasCameraPermission(this),
+                )
                 if (!isForeground || currentType != type || currentNotificationId != targetId) {
                     val appliedType = try {
                         startForeground(targetId, notif, type)
                         type
                     } catch (se: SecurityException) {
-                        // Android 14+ may block adding MICROPHONE FGS from a strictly background transition;
+                        // Android 14+ may block adding MICROPHONE/CAMERA FGS from a strictly background transition;
                         // keep call alive with PHONE_CALL FGS rather than leaving REMOTE_MESSAGING.
-                        val fallbackType = type and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE.inv()
+                        val mediaMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                        val fallbackType = type and mediaMask.inv()
                         if (fallbackType != 0 && fallbackType != type) {
                             Log.w("CallService", "MICROPHONE FGS blocked (${se.message}); promoting PHONE_CALL only")
                             try {
@@ -906,14 +914,29 @@ class CallService : Service() {
             }
         }
 
-        internal fun resolveForegroundType(mode: Int, hasMicPermission: Boolean, sdkInt: Int): Int = when {
+        internal fun shouldShowIncomingNotification(call: CallSnapshot): Boolean =
+            !call.outgoing && !call.answering && call.state == com.pp.jiocall.sip.CallState.RINGING
+
+        internal fun resolveForegroundType(
+            mode: Int,
+            hasMicPermission: Boolean,
+            sdkInt: Int,
+            hasCameraPermission: Boolean = false,
+        ): Int = when {
             mode == MODE_STATUS && sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
             mode == MODE_ONGOING && hasMicPermission ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    (if (hasCameraPermission) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
             else ->
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
         }
+
+        internal fun hasCameraPermission(context: Context): Boolean = runCatching {
+            ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
 
         fun start(context: Context) {
             val intent = Intent(context, CallService::class.java).apply {

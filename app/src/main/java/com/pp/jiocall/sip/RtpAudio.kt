@@ -36,6 +36,9 @@ class RtpAudio(
     @Volatile private var boundIpv6: Boolean = isIpv6(preferredIp)
 
     val port: Int get() = socket?.localPort ?: 0
+
+    /** Uptime ms of the last inbound RTP packet, 0 when nothing has arrived yet. */
+    fun lastInboundAtMs(): Long = lastRxAtMs
     @Volatile var amrOctetAligned: Boolean = false
         private set
 
@@ -51,6 +54,8 @@ class RtpAudio(
     @Volatile private var remoteAddr: InetAddress? = null
     @Volatile private var remotePort: Int = 0
     private var lastRxSsrc: Long = -1L
+    /** When the last RTP packet arrived, for telling a live call from a dead one. */
+    @Volatile private var lastRxAtMs: Long = 0L
     private var txCodec: Codec = Codec.AMR_WB
     private var txPayloadType: Int = 96
     private var txOctetAligned: Boolean = false
@@ -708,6 +713,7 @@ class RtpAudio(
                     jitterBuffer.reset()
                 }
 
+                lastRxAtMs = elapsedOrWallMs()
                 val rxCount = packetsRx.incrementAndGet()
                 if (rxCount == 1L || rxCount % 100L == 0L) {
                     Log.i(

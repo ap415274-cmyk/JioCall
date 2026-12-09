@@ -71,6 +71,7 @@ class App : Application() {
     @Volatile private var contactsSyncedInSession = false
     private var lastStatusText: String? = null
     private var engineStarted = false
+    @Volatile private var pausedForTest = false
     private val cooldownUntil = ConcurrentHashMap<Long, Long>()
     private val lastRenewSuccessAt = ConcurrentHashMap<Long, Long>()
     private val renewMutex = Mutex()
@@ -125,8 +126,10 @@ class App : Application() {
     }
 
     fun startBackgroundEngine(ensureService: Boolean = true) {
+        if (pausedForTest) return
         reloadFromStoreIfNeeded()
         val shouldStartService = synchronized(engineLock) {
+            if (pausedForTest) return
             if (!engineStarted) {
                 engineStarted = true
                 engine.apply(accountsFlow.value, settingsFlow.value)
@@ -139,6 +142,22 @@ class App : Application() {
         startServiceWatcher()
         startNetworkWatcher()
         startRouterRefresh()
+    }
+
+    internal fun pauseBackgroundEngineForTest() {
+        pausedForTest = true
+        synchronized(engineLock) {
+            engineStarted = false
+            refreshJob?.cancel()
+            refreshJob = null
+            serviceJob?.cancel()
+            serviceJob = null
+            networkRecoveryJob?.cancel()
+            networkRecoveryJob = null
+            lastStatusText = null
+            engine.stopAll(unregister = false)
+        }
+        CallService.stop(this)
     }
 
     fun saveAccount(account: Account) {
@@ -307,6 +326,7 @@ class App : Application() {
      * the foreground after long background or Doze periods.
      */
     fun onAppForegrounded() {
+        if (pausedForTest) return
         reloadFromStoreIfNeeded()
         if (settingsFlow.value.backgroundService && accountsFlow.value.any { it.enabled }) {
             CallService.start(this)
@@ -334,7 +354,7 @@ class App : Application() {
         awaitCompletion: Boolean,
         onFinished: (() -> Unit)? = null,
     ) {
-        if (!engineStarted) {
+        if (pausedForTest || !engineStarted) {
             onFinished?.invoke()
             return
         }
@@ -369,19 +389,22 @@ class App : Application() {
     }
 
     private fun scheduleNetworkRecovery() {
+        if (pausedForTest || !engineStarted) return
         networkRecoveryJob?.cancel()
         networkRecoveryJob = scope.launch {
             delay(450)
+            if (pausedForTest || !engineStarted) return@launch
             Log.i("JioCallApp", "Network state/link updated; verifying router credentials & SIP registration")
             runRecoveryCheck(clearNetworkBackoff = true, forceProbe = false, onNetworkChange = true)
         }
     }
 
     private fun startRouterRefresh() {
-        if (refreshJob?.isActive == true) return
+        if (pausedForTest || refreshJob?.isActive == true) return
         refreshJob = scope.launch {
-            while (isActive) {
+            while (isActive && !pausedForTest) {
                 refreshStaleCredentials(clearNetworkBackoff = false)
+                if (pausedForTest) break
                 engine.ensureHealthyRegistration(forceProbe = true)
                 delay(60_000)
             }

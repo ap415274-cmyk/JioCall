@@ -10,6 +10,7 @@ import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.ContactItem
 import com.pp.jiocall.data.Store
 import com.pp.jiocall.data.Transport
+import com.pp.jiocall.sip.CallService
 import com.pp.jiocall.sip.CallAudioController
 import com.pp.jiocall.sip.CallState
 import com.pp.jiocall.sip.Codec
@@ -22,6 +23,7 @@ import com.pp.jiocall.sip.SipEngine
 import com.pp.jiocall.sip.SipMessage
 import com.pp.jiocall.sip.SipTransport
 import com.pp.jiocall.sip.planMedia
+import com.pp.jiocall.ui.shouldShowVideoCallScreen
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -39,6 +41,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class BugFixRegressionTest {
 
@@ -529,6 +536,438 @@ class BugFixRegressionTest {
             }
             assertEquals(1L, engine.call.value?.accountId)
             assertEquals(2L, engine.secondaryCall.value?.accountId)
+        } finally {
+            engine.stopAll()
+            runCatching { server.close() }
+            rxThread.join(1000)
+        }
+    }
+
+    @Test
+    fun directVideoDialEntersVideoScreenImmediatelyAndIncomingVideoAnswerDefaultsToVideo() {
+        val ctx = stubContext()
+        val server = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        server.soTimeout = 3000
+        val regCount = CountDownLatch(1)
+        val inviteCount = CountDownLatch(1)
+        val okSentCount = CountDownLatch(1)
+        val lastOkSdp = AtomicReference<String>("")
+        var clientAddr: InetAddress? = null
+        var clientPort = 0
+
+        val rxThread = Thread {
+            val buf = ByteArray(8192)
+            while (!server.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    server.receive(pkt)
+                } catch (_: Exception) {
+                    continue
+                }
+                val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                when {
+                    msg.startsWith("REGISTER ") -> {
+                        clientAddr = pkt.address
+                        clientPort = pkt.port
+                        val ok = "SIP/2.0 200 OK\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                            "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=srv\r\n" +
+                            "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                            "Contact: ${headerValue(msg, "Contact")};expires=300\r\nContent-Length: 0\r\n\r\n"
+                        val b = ok.toByteArray(Charsets.UTF_8)
+                        server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                        regCount.countDown()
+                    }
+                    msg.startsWith("INVITE ") -> {
+                        val ringing = "SIP/2.0 180 Ringing\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                            "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=callee\r\n" +
+                            "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                            "Content-Length: 0\r\n\r\n"
+                        val b = ringing.toByteArray(Charsets.UTF_8)
+                        server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                        inviteCount.countDown()
+                    }
+                    msg.startsWith("SIP/2.0 200 OK") && headerValue(msg, "CSeq").endsWith("INVITE") -> {
+                        lastOkSdp.set(msg)
+                        okSentCount.countDown()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SipEngine(ctx, Store(ctx))
+        val acc = Account(
+            id = 1L,
+            label = "Line1",
+            server = "127.0.0.1:${server.localPort}",
+            domain = "127.0.0.1",
+            username = "+911000000010",
+            transport = Transport.UDP,
+            enabled = true,
+        )
+        try {
+            engine.apply(listOf(acc), AppSettings(backgroundService = false, ringtone = false))
+            assertTrue("Expected account to register", regCount.await(3, TimeUnit.SECONDS))
+
+            // 1. Outgoing direct video call must select VideoCallScreen immediately in DIALING/RINGING.
+            assertEquals(null, engine.dial(1L, "+919900000011", video = true))
+            val outSnap = engine.call.value!!
+            assertTrue("Direct outgoing video dial must expose video=true immediately", outSnap.video)
+            assertTrue("Direct outgoing video dial must open VideoCallScreen right away", shouldShowVideoCallScreen(outSnap))
+            assertTrue("Expected outgoing INVITE", inviteCount.await(3, TimeUnit.SECONDS))
+            engine.hangup()
+            val endDeadline = System.currentTimeMillis() + 2000L
+            while (engine.call.value != null && System.currentTimeMillis() < endDeadline) {
+                Thread.sleep(20L)
+            }
+
+            // 2. Incoming video INVITE answered with default answer() must keep video and leave incoming notification mode.
+            val videoSdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+                "m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n" +
+                "m=video 40002 RTP/AVP 97\r\na=rtpmap:97 H264/90000\r\n" +
+                "a=fmtp:97 profile-level-id=42e01e;packetization-mode=1\r\na=sendrecv\r\n"
+            val inv = "INVITE sip:+911000000010@127.0.0.1:5060 SIP/2.0\r\n" +
+                "Via: SIP/2.0/UDP 127.0.0.1:${server.localPort};branch=z9hG4bK-vidin1\r\n" +
+                "From: <sip:+919900000012@127.0.0.1>;tag=vid1\r\n" +
+                "To: <sip:+911000000010@127.0.0.1>\r\n" +
+                "Call-ID: vid-in-default@127.0.0.1\r\nCSeq: 1 INVITE\r\n" +
+                "Content-Type: application/sdp\r\nContent-Length: ${videoSdp.toByteArray().size}\r\n\r\n$videoSdp"
+            val invBytes = inv.toByteArray(Charsets.UTF_8)
+            server.send(DatagramPacket(invBytes, invBytes.size, clientAddr!!, clientPort))
+            val inDeadline = System.currentTimeMillis() + 3000L
+            while (engine.call.value == null && System.currentTimeMillis() < inDeadline) {
+                Thread.sleep(20L)
+            }
+            val inSnap = engine.call.value!!
+            assertTrue("Incoming video offer must set videoOffered=true", inSnap.videoOffered)
+            assertTrue("Ringing incoming call must use incoming notification mode", CallService.shouldShowIncomingNotification(inSnap))
+            assertFalse("Unanswered ringing call must stay on incoming screen before Answer", shouldShowVideoCallScreen(inSnap))
+
+            engine.answer()
+            val ansSnap = engine.call.value!!
+            assertTrue("Default answer() on incoming video call must keep video=true", ansSnap.video)
+            assertTrue("Default answer() on incoming video call must turn cameraOn=true", ansSnap.cameraOn)
+            assertFalse("Answering call must NOT revert CallService to MODE_INCOMING", CallService.shouldShowIncomingNotification(ansSnap))
+            assertTrue("Answering incoming video call must route to VideoCallScreen", shouldShowVideoCallScreen(ansSnap))
+            assertTrue("Expected 200 OK for answered incoming video call", okSentCount.await(3, TimeUnit.SECONDS))
+            assertTrue("200 OK must accept m=video (non-zero port)", Regex("(?m)^m=video\\s+[1-9]\\d*\\b").containsMatchIn(lastOkSdp.get()))
+        } finally {
+            engine.stopAll()
+            runCatching { server.close() }
+            rxThread.join(1000)
+        }
+    }
+
+    @Test
+    fun directVideo488EmitsNoticeAndRedialsAsVoice() {
+        val ctx = stubContext()
+        val server = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        server.soTimeout = 3000
+        val regCount = CountDownLatch(1)
+        val voiceRedialCount = CountDownLatch(1)
+        val invites = CopyOnWriteArrayList<String>()
+
+        val rxThread = Thread {
+            val buf = ByteArray(8192)
+            while (!server.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    server.receive(pkt)
+                } catch (_: Exception) {
+                    continue
+                }
+                val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                when {
+                    msg.startsWith("REGISTER ") -> {
+                        val ok = "SIP/2.0 200 OK\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                            "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=srv\r\n" +
+                            "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                            "Contact: ${headerValue(msg, "Contact")};expires=300\r\nContent-Length: 0\r\n\r\n"
+                        val b = ok.toByteArray(Charsets.UTF_8)
+                        server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                        regCount.countDown()
+                    }
+                    msg.startsWith("INVITE ") -> {
+                        invites += msg
+                        val resp = if (invites.size == 1) {
+                            "SIP/2.0 488 Not Acceptable Here\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                                "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=ibcf\r\n" +
+                                "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                                "Content-Length: 0\r\n\r\n"
+                        } else {
+                            "SIP/2.0 180 Ringing\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                                "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=callee\r\n" +
+                                "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                                "Content-Length: 0\r\n\r\n"
+                        }
+                        val b = resp.toByteArray(Charsets.UTF_8)
+                        server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                        if (invites.size >= 2) voiceRedialCount.countDown()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SipEngine(ctx, Store(ctx))
+        val notices = CopyOnWriteArrayList<String>()
+        val noticeScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        noticeScope.launch {
+            engine.notices.collect { notices += it }
+        }
+        val acc = Account(
+            id = 1L,
+            label = "Line1",
+            server = "127.0.0.1:${server.localPort}",
+            domain = "127.0.0.1",
+            username = "+911000000021",
+            transport = Transport.UDP,
+            enabled = true,
+        )
+        try {
+            engine.apply(listOf(acc), AppSettings(backgroundService = false, ringtone = false))
+            assertTrue("Expected account to register", regCount.await(3, TimeUnit.SECONDS))
+
+            assertEquals(null, engine.dial(1L, "+919900000021", video = true))
+            assertTrue("Expected automatic voice redial INVITE after 488", voiceRedialCount.await(4, TimeUnit.SECONDS))
+
+            assertTrue("First INVITE must offer m=video", invites[0].contains("m=video "))
+            assertFalse("Voice fallback INVITE must NOT offer m=video", invites[1].contains("m=video "))
+            assertTrue(
+                "Expected snackbar notice for video fallback",
+                notices.contains("Video isn't available for this number, calling by voice"),
+            )
+            val snapDeadline = System.currentTimeMillis() + 2000L
+            while ((engine.call.value == null || engine.call.value?.video == true) && System.currentTimeMillis() < snapDeadline) {
+                Thread.sleep(20L)
+            }
+            val snap = engine.call.value!!
+            assertTrue(snap.outgoing)
+            assertFalse("Fallback voice call must expose video=false", snap.video)
+            assertEquals("+919900000021", snap.number)
+        } finally {
+            noticeScope.cancel()
+            engine.stopAll()
+            runCatching { server.close() }
+            rxThread.join(1000)
+        }
+    }
+
+    @Test
+    fun hangupDuring488VoiceFallbackCancelsRedial() {
+        val ctx = stubContext()
+        val server = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        server.soTimeout = 3000
+        val regCount = CountDownLatch(1)
+        val firstInviteCount = CountDownLatch(1)
+        val invites = CopyOnWriteArrayList<String>()
+
+        val rxThread = Thread {
+            val buf = ByteArray(8192)
+            while (!server.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    server.receive(pkt)
+                } catch (_: Exception) {
+                    continue
+                }
+                val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                when {
+                    msg.startsWith("REGISTER ") -> {
+                        val ok = "SIP/2.0 200 OK\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                            "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=srv\r\n" +
+                            "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                            "Contact: ${headerValue(msg, "Contact")};expires=300\r\nContent-Length: 0\r\n\r\n"
+                        val b = ok.toByteArray(Charsets.UTF_8)
+                        server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                        regCount.countDown()
+                    }
+                    msg.startsWith("INVITE ") -> {
+                        invites += msg
+                        firstInviteCount.countDown()
+                        val resp = "SIP/2.0 488 Not Acceptable Here\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                            "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=ibcf\r\n" +
+                            "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                            "Content-Length: 0\r\n\r\n"
+                        val b = resp.toByteArray(Charsets.UTF_8)
+                        server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SipEngine(ctx, Store(ctx))
+        val noticeSeen = CountDownLatch(1)
+        val noticeScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        noticeScope.launch {
+            engine.notices.collect { noticeSeen.countDown() }
+        }
+        val acc = Account(
+            id = 1L,
+            label = "Line1",
+            server = "127.0.0.1:${server.localPort}",
+            domain = "127.0.0.1",
+            username = "+911000000022",
+            transport = Transport.UDP,
+            enabled = true,
+        )
+        try {
+            engine.apply(listOf(acc), AppSettings(backgroundService = false, ringtone = false))
+            assertTrue("Expected account to register", regCount.await(3, TimeUnit.SECONDS))
+
+            assertEquals(null, engine.dial(1L, "+919900000022", video = true))
+            assertTrue("Expected first INVITE", firstInviteCount.await(3, TimeUnit.SECONDS))
+            assertTrue("Expected fallback notice before 200ms dial window elapses", noticeSeen.await(3, TimeUnit.SECONDS))
+            engine.hangup()
+
+            Thread.sleep(450L)
+            assertEquals("Hangup during fallback delay must cancel voice redial", 1, invites.size)
+            assertEquals(null, engine.call.value)
+        } finally {
+            noticeScope.cancel()
+            engine.stopAll()
+            runCatching { server.close() }
+            rxThread.join(1000)
+        }
+    }
+
+    @Test
+    fun directVideoEarlyUpdateDropRecoversAfter200OkWithoutSdp() {
+        val ctx = stubContext()
+        val server = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        server.soTimeout = 3000
+        val regCount = CountDownLatch(1)
+        val firstInviteCount = CountDownLatch(1)
+        val updateOkCount = CountDownLatch(1)
+        val recoveryReinviteCount = CountDownLatch(1)
+        val recoveryAckCount = CountDownLatch(1)
+        val inviteRef = AtomicReference<String>("")
+        val clientAddrRef = AtomicReference<InetAddress?>()
+        val clientPortRef = java.util.concurrent.atomic.AtomicInteger(0)
+        val videoReinviteCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val earlyVideoSdp = "v=0\r\no=op 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n" +
+            "m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n" +
+            "m=video 40002 RTP/AVP 97\r\na=rtpmap:97 H264/90000\r\n" +
+            "a=fmtp:97 profile-level-id=42e01e; packetization-mode=1\r\na=sendrecv\r\n"
+
+        val rxThread = Thread {
+            val buf = ByteArray(8192)
+            while (!server.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    server.receive(pkt)
+                } catch (_: Exception) {
+                    continue
+                }
+                val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                when {
+                    msg.startsWith("REGISTER ") -> {
+                        clientAddrRef.set(pkt.address)
+                        clientPortRef.set(pkt.port)
+                        val ok = "SIP/2.0 200 OK\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                            "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=srv\r\n" +
+                            "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                            "Contact: ${headerValue(msg, "Contact")};expires=300\r\nContent-Length: 0\r\n\r\n"
+                        val b = ok.toByteArray(Charsets.UTF_8)
+                        server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                        regCount.countDown()
+                    }
+                    msg.startsWith("INVITE ") -> {
+                        if (inviteRef.compareAndSet("", msg)) {
+                            val early183 = "SIP/2.0 183 Session Progress\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                                "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")};tag=op31\r\n" +
+                                "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                                "Contact: <sip:op@127.0.0.1:${server.localPort}>;video\r\n" +
+                                "Content-Type: application/sdp\r\nContent-Length: ${earlyVideoSdp.toByteArray().size}\r\n\r\n$earlyVideoSdp"
+                            val b = early183.toByteArray(Charsets.UTF_8)
+                            server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                            firstInviteCount.countDown()
+                        } else if (Regex("(?m)^m=video\\s+[1-9]\\d*\\b").containsMatchIn(msg)) {
+                            videoReinviteCount.incrementAndGet()
+                            val ok = "SIP/2.0 200 OK\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                                "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")}\r\n" +
+                                "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                                "Contact: <sip:op@127.0.0.1:${server.localPort}>;video\r\n" +
+                                "Content-Type: application/sdp\r\nContent-Length: ${earlyVideoSdp.toByteArray().size}\r\n\r\n$earlyVideoSdp"
+                            val b = ok.toByteArray(Charsets.UTF_8)
+                            server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                            recoveryReinviteCount.countDown()
+                        }
+                    }
+                    msg.startsWith("UPDATE ") -> {
+                        if (Regex("(?m)^m=video\\s+[1-9]\\d*\\b").containsMatchIn(msg)) {
+                            videoReinviteCount.incrementAndGet()
+                            val ok = "SIP/2.0 200 OK\r\nVia: ${headerValue(msg, "Via")}\r\n" +
+                                "From: ${headerValue(msg, "From")}\r\nTo: ${headerValue(msg, "To")}\r\n" +
+                                "Call-ID: ${headerValue(msg, "Call-ID")}\r\nCSeq: ${headerValue(msg, "CSeq")}\r\n" +
+                                "Contact: <sip:op@127.0.0.1:${server.localPort}>;video\r\n" +
+                                "Content-Type: application/sdp\r\nContent-Length: ${earlyVideoSdp.toByteArray().size}\r\n\r\n$earlyVideoSdp"
+                            val b = ok.toByteArray(Charsets.UTF_8)
+                            server.send(DatagramPacket(b, b.size, pkt.address, pkt.port))
+                            recoveryReinviteCount.countDown()
+                            recoveryAckCount.countDown()
+                        }
+                    }
+                    msg.startsWith("SIP/2.0 200 OK") && headerValue(msg, "CSeq").endsWith("UPDATE") -> {
+                        updateOkCount.countDown()
+                    }
+                    msg.startsWith("ACK ") && videoReinviteCount.get() > 0 -> {
+                        recoveryAckCount.countDown()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val engine = SipEngine(ctx, Store(ctx))
+        val acc = Account(
+            id = 1L,
+            label = "Line1",
+            server = "127.0.0.1:${server.localPort}",
+            domain = "127.0.0.1",
+            username = "+911000000031",
+            transport = Transport.UDP,
+            enabled = true,
+        )
+        try {
+            engine.apply(listOf(acc), AppSettings(backgroundService = false, ringtone = false))
+            assertTrue("Expected account to register", regCount.await(3, TimeUnit.SECONDS))
+
+            assertEquals(null, engine.dial(1L, "+919900000031", video = true))
+            assertTrue("Expected initial video INVITE", firstInviteCount.await(3, TimeUnit.SECONDS))
+            val inv = inviteRef.get()
+            val cAddr = clientAddrRef.get()!!
+            val cPort = clientPortRef.get()
+            val callId = headerValue(inv, "Call-ID")
+            val from = headerValue(inv, "From")
+            val to = "${headerValue(inv, "To")};tag=op31"
+            val contact = headerValue(inv, "Contact").substringAfter('<').substringBefore('>')
+
+            // Early UPDATE disables early video (m=video 0) while Contact keeps ;video
+            val dropVideoSdp = earlyVideoSdp.replace("m=video 40002", "m=video 0")
+            val upd = "UPDATE $contact SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:${server.localPort};branch=z9hG4bK-upd3\r\n" +
+                "From: $to\r\nTo: $from\r\nCall-ID: $callId\r\nCSeq: 3 UPDATE\r\n" +
+                "Contact: <sip:op@127.0.0.1:${server.localPort}>;video\r\n" +
+                "Content-Type: application/sdp\r\nContent-Length: ${dropVideoSdp.toByteArray().size}\r\n\r\n$dropVideoSdp"
+            val updBytes = upd.toByteArray(Charsets.UTF_8)
+            server.send(DatagramPacket(updBytes, updBytes.size, cAddr, cPort))
+            assertTrue("Expected 200 OK to early UPDATE", updateOkCount.await(3, TimeUnit.SECONDS))
+            assertTrue("Direct outgoing video call must stay in VideoCallScreen during early ringing", engine.call.value!!.video)
+
+            // Final 200 OK carries no SDP body (same as Jio ISBC after UPDATE/cseq=3)
+            val ok200 = "SIP/2.0 200 OK\r\nVia: ${headerValue(inv, "Via")}\r\n" +
+                "From: $from\r\nTo: $to\r\nCall-ID: $callId\r\nCSeq: ${headerValue(inv, "CSeq")}\r\n" +
+                "Contact: <sip:op@127.0.0.1:${server.localPort}>;video\r\nContent-Length: 0\r\n\r\n"
+            val okBytes = ok200.toByteArray(Charsets.UTF_8)
+            server.send(DatagramPacket(okBytes, okBytes.size, cAddr, cPort))
+
+            assertTrue("Expected automatic post-200 video recovery re-INVITE", recoveryReinviteCount.await(4, TimeUnit.SECONDS))
+            assertTrue("Expected ACK for recovery re-INVITE", recoveryAckCount.await(4, TimeUnit.SECONDS))
+            val activeDeadline = System.currentTimeMillis() + 2000L
+            while (engine.call.value?.videoActive != true && System.currentTimeMillis() < activeDeadline) {
+                Thread.sleep(20L)
+            }
+            val snap = engine.call.value!!
+            assertTrue("Direct outgoing video call must restore videoActive=true", snap.videoActive)
+            assertTrue("Direct outgoing video call must keep cameraOn=true", snap.cameraOn)
         } finally {
             engine.stopAll()
             runCatching { server.close() }

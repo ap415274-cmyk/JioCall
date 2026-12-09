@@ -113,6 +113,8 @@ fun DialerScreen(
     lastNumber: String = "",
     expandSignal: Int = 0,
     onDial: (String, Long?) -> String?,
+    /** Long-pressing the call pill places a video call. */
+    onDialVideo: ((String, Long?) -> String?)? = null,
     onDialVoicemail: ((Long?) -> Unit)? = null,
     onOpenAccounts: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -764,7 +766,7 @@ fun DialerScreen(
                             scaleY = callScale
                         }
                         .clip(RoundedCornerShape(23.dp))
-                        .clickable(
+                        .combinedClickable(
                             interactionSource = callInteraction,
                             indication = ripple(bounded = true, color = Color.White),
                             enabled = canPressCall,
@@ -772,6 +774,20 @@ fun DialerScreen(
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 val target = number.ifBlank { lastNumber }
                                 if (target.isNotBlank()) {
+                                    if (onDial(target, selectedAccount?.id) == null) {
+                                        number = ""
+                                    }
+                                }
+                            },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val target = number.ifBlank { lastNumber }
+                                val dialVideo = onDialVideo
+                                if (target.isNotBlank() && dialVideo != null) {
+                                    if (dialVideo(target, selectedAccount?.id) == null) {
+                                        number = ""
+                                    }
+                                } else if (target.isNotBlank()) {
                                     if (onDial(target, selectedAccount?.id) == null) {
                                         number = ""
                                     }
@@ -796,6 +812,13 @@ fun DialerScreen(
                             color = Color.White,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "· hold for video",
+                            color = Color(0xCCFFFFFF),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
                         )
                     }
                 }

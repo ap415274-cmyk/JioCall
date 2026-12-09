@@ -42,6 +42,10 @@ class SipCall internal constructor(
     var startedAt: Long = 0L
     var endedAt: Long = 0L
     var error: String? = null
+    /** The SIP status that ended the call before it connected (0 when unknown). */
+    @Volatile var failureCode: Int = 0
+    /** The number as the user dialled it, so a refused video call can be redialled as a voice call. */
+    internal var dialedNumber: String = ""
     @Volatile
     var declinedByUser: Boolean = false
 
@@ -49,6 +53,8 @@ class SipCall internal constructor(
     internal var remoteTag: String? = null
     internal var remoteTarget: String = ""
     internal var inviteCseq: Long = 1L
+    /** Via branch of the initial INVITE, to tell retransmissions from forked requests. */
+    internal var inviteBranch: String? = null
     internal var dialogCseq: Long = 1L
     internal var branch: String = ""
     internal var media: RtpAudio? = null
@@ -80,6 +86,56 @@ class SipCall internal constructor(
     internal var supportsRfc2833: Boolean = true
     internal var qualityProvider: (() -> CallQuality?)? = null
     internal var onNativeMediaPause: (() -> Unit)? = null
+
+    // ---- video
+    /** The call's video media, once the call uses any. */
+    internal var videoMedia: VideoMedia? = null
+    internal var videoTarget: VideoSurfaceTarget? = null
+    internal var videoPendingRemote: Sdp.VideoRemote? = null
+    /** The user wanted a video call (offered video, or answered with video). */
+    @Volatile var wantVideo: Boolean = false
+
+    /** Puts `m=video` in the outgoing offer itself instead of adding it after the answer. */
+    @Volatile var offerVideoInInvite: Boolean = false
+    @Volatile internal var earlyVideoDroppedBeforeConfirm: Boolean = false
+    @Volatile internal var remoteContactHasVideo: Boolean = false
+    @Volatile internal var directVideoRecoveryAttempted: Boolean = false
+
+    /** The video offer in flight went out as an UPDATE (no ACK is owed for it). */
+    @Volatile var videoOfferIsUpdate: Boolean = false
+    @Volatile var videoActive: Boolean = false
+    @Volatile var videoSending: Boolean = false
+    @Volatile var videoReceiving: Boolean = false
+    /** The peer's offer had a usable `m=video` line ("Answer with video"). */
+    @Volatile var videoOfferedByPeer: Boolean = false
+    /** The peer added video mid-call to an audio call; awaiting user camera/audio choice. */
+    @Volatile var videoUpgradePendingByPeer: Boolean = false
+    /** An `m=video` line exists in the dialog, even if it was rejected with port 0. */
+    @Volatile var videoLinePresent: Boolean = false
+    /**
+     * The peer answered `m=video 0`. RFC 3264 keeps a rejected stream rejected
+     * for the rest of the dialog, so video is only offered again if the user
+     * taps the camera (which clears this) — never automatically.
+     */
+    @Volatile var videoRefused: Boolean = false
+    @Volatile var cameraOn: Boolean = false
+    @Volatile var videoPayloadType: Int = H264.PT
+    internal var videoRemoteHost: String = ""
+    internal var videoRemotePort: Int = 0
+    internal var videoCseq: Long = 0L
+    internal var videoBranch: String = ""
+
+    // ---- RFC 4028 session timer
+    /** Expiry the network asked for, in seconds (0 = the dialog has no timer). */
+    internal var sessionExpiresSec: Int = 0
+    /** True when the network made us the refresher (`refresher=uac`). */
+    internal var sessionTimerOurs: Boolean = false
+    /** CSeq and branch of a session-refresh re-INVITE in flight. */
+    internal var sessionCseq: Long = 0L
+    internal var sessionBranch: String = ""
+    internal var sessionTimerJob: Job? = null
+    /** The signalling connection died under a live dialog and it must be re-homed. */
+    @Volatile internal var dialogOrphaned: Boolean = false
 
     val answered: Boolean get() = state == CallState.ACTIVE || state == CallState.HELD
 }
@@ -121,6 +177,8 @@ class SipAccount(
     )
     private val terminatedInvites = ConcurrentHashMap<String, TerminatedInvite>()
     private val cancelledInvites = ConcurrentHashMap<String, CancelledInvite>()
+    /** Timer-G retransmission jobs for final non-2xx responses, keyed by Call-ID. */
+    private val finalResponseRetransmitJobs = ConcurrentHashMap<String, Job>()
     @Volatile
     private var transport: SipTransport? = null
 
@@ -163,10 +221,32 @@ class SipAccount(
 
     val registrationState: RegState get() = registration
 
-    private val pjsip: PjsipAccountSession? = if (PjsipRuntime.isAvailable()) {
-        PjsipAccountSession(
+    /**
+     * Calls run on the native engine, exactly like RusTone: the `libpjsua2.so`
+     * in `jniLibs` is the jf-landline build, whose pjmedia is compiled without
+     * assertions, so the AMR-NB decoder no longer aborts the process and Jio's
+     * AMR-only trunks can be served by pjsua2.
+     *
+     * The pure-Kotlin stack (SDP/RTP/MediaCodec) stays for the one thing the
+     * bundled native library cannot do: video, because there is no libopenh264
+     * in the bundle for pjmedia. A video call hands the account to it and the
+     * native session takes the account back when that call ends.
+     */
+    private val nativeEngineAvailable: Boolean by lazy { PjsipRuntime.isAvailable() }
+
+    /** Native PJSIP session, or null while the Kotlin stack owns the account. */
+    @Volatile
+    private var pjsip: PjsipAccountSession? = null
+
+    /** The Kotlin stack borrowed the account for a video call and must hand it back. */
+    @Volatile
+    private var returnToNativeAfterVideo = false
+
+    private fun newNativeSession(startNow: Boolean = false): PjsipAccountSession? {
+        if (!nativeEngineAvailable) return null
+        val session = PjsipAccountSession(
             context = context,
-            initial = initial,
+            initial = account,
             settings = settings,
             applyDialPlan = ::applyDialPlan,
             onRegistration = { state, reason, code ->
@@ -177,12 +257,46 @@ class SipAccount(
             onCallUpdate = { call -> onCallUpdate(this, call) },
             onCredentialRefreshRequested = onCredentialRefreshRequested,
         )
-    } else {
-        null
+        if (startNow) session.start()
+        return session
+    }
+
+    init {
+        pjsip = newNativeSession()
+    }
+
+    /**
+     * Gives the account to the Kotlin stack for a video call: the native session
+     * unregisters, and [endCall] brings pjsua2 back once the call is over.
+     */
+    private fun handOverToKotlinForVideo() {
+        val session = pjsip ?: return
+        pjsip = null
+        returnToNativeAfterVideo = true
+        Log.i("JioCall", "video call: handing ${account.title()} to the built-in RTP stack")
+        scope.launch(Dispatchers.IO) {
+            runCatching { session.stop(unregister = true) }
+            // `pjsip` is null now, so this brings the Kotlin stack up (connect +
+            // REGISTER) and the dial's recovery path waits for it.
+            runCatching { start() }
+        }
+    }
+
+    /** RusTone's engine again, once the video call that borrowed the account is done. */
+    private fun restoreNativeAfterVideo() {
+        if (!returnToNativeAfterVideo) return
+        if (pjsip != null || !nativeEngineAvailable) return
+        if (hasProtectedLiveCall() || calls.isNotEmpty()) return
+        returnToNativeAfterVideo = false
+        Log.i("JioCall", "video call over: ${account.title()} back on the native PJSIP engine")
+        start()
     }
 
     fun start() {
-        pjsip?.let {
+        // While a video call borrows the account `pjsip` stays null on purpose:
+        // starting the native session here would take it straight back.
+        val native = pjsip ?: if (returnToNativeAfterVideo) null else newNativeSession()?.also { pjsip = it }
+        native?.let {
             it.start()
             return
         }
@@ -397,6 +511,7 @@ class SipAccount(
     }
 
     fun stop(unregister: Boolean = true) {
+        returnToNativeAfterVideo = false
         pjsip?.let {
             it.stop(unregister)
             return
@@ -412,6 +527,8 @@ class SipAccount(
             registerWatchdog = null
             transport.also { transport = null }
         }
+        finalResponseRetransmitJobs.values.forEach { it.cancel() }
+        finalResponseRetransmitJobs.clear()
         calls.values.toList().forEach { endCall(it, "Signed out") }
         if (connection != null) {
             if (unregister) {
@@ -468,6 +585,9 @@ class SipAccount(
         }
     }
 
+    /** True while pjsua2 owns this account's calls (that library has no video codec). */
+    internal fun isNativeEngine(): Boolean = pjsip != null
+
     private fun hasProtectedLiveCall(): Boolean = calls.values.any {
         it.answered ||
             !it.outgoing ||
@@ -492,15 +612,32 @@ class SipAccount(
         }
     }
 
+    /**
+     * Asked to place `number` as a normal voice call because a video call to it
+     * was refused. SipEngine sets this so the retry goes through the dialer's
+     * own path (UI snapshot, foreground service, audio focus).
+     */
+
+
+    /** Shortens the RFC 4028 refresh interval so tests can observe the refresh. */
+    @Volatile internal var sessionRefreshOverrideMs: Long? = null
+
     // ------------------------------------------------------------------ calls
 
-    fun dial(rawNumber: String): SipCall? {
-        pjsip?.let { return it.dial(rawNumber) }
+    fun dial(rawNumber: String, video: Boolean = false): SipCall? {
+        pjsip?.let { return it.dial(rawNumber, video) }
+        val wasNative = false
         val number = applyDialPlan(rawNumber.trim())
+        Log.i("JioCall", "dial raw='$rawNumber' number='$number' video=$video")
         if (number.isEmpty()) return null
         val target = dialTarget(number)
-        val media = RtpAudio(context, transport?.localIp.orEmpty())
-        if (media.port == 0) return null
+        // A hand-over for video dials before the Kotlin stack has a transport;
+        // sendInvite() then opens the RTP socket once registration is up, using
+        // the connection's real local address.
+        val media = RtpAudio(context, transport?.localIp.orEmpty()).takeIf { it.port != 0 }
+        if (media == null) {
+            Log.i("JioCall", "dial $number: RTP socket deferred until the stack is registered")
+        }
         val call = SipCall(UUID.randomUUID().toString(), true, account.id, account.title()).apply {
             remoteNumber = number
             remoteUri = target
@@ -509,6 +646,15 @@ class SipAccount(
             inviteCseq = 1L
             dialogCseq = 1L
             branch = "z9hG4bK" + randomTag(12)
+            dialedNumber = rawNumber.trim()
+            wantVideo = video
+            cameraOn = video
+            // RusTone dials video calls with the m=video line in the first INVITE
+            // (its sip.log shows Jio answering with a live video port), and a
+            // handset refuses a mid-call upgrade with 488, so the video line has
+            // to be in the offer that sets the call up as a video call.
+            videoLinePresent = video
+            offerVideoInInvite = video
         }
         calls[call.callId] = call
         val conn = transport
@@ -516,7 +662,8 @@ class SipAccount(
         val provisioningExpired = account.provisioning?.expiresAt?.let {
             it - (System.currentTimeMillis() / 1000L) <= 60L
         } ?: false
-        val needsRecovery = provisioningExpired ||
+        val needsRecovery = (video && wasNative) ||
+            provisioningExpired ||
             conn == null ||
             conn.isClosed() ||
             (needsRegistrar && registration != RegState.REGISTERED) ||
@@ -567,20 +714,34 @@ class SipAccount(
 
     fun answer(call: SipCall) {
         pjsip?.let {
-            it.answer(call)
+            it.answer(call, call.wantVideo)
             return
         }
         val invite = call.pendingInvite ?: run {
             Log.w("JioCall", "answer: no pending INVITE for ${call.remoteNumber} (state=${call.state}, answered=${call.answered})")
             return
         }
-        if (call.answered || call.answering || call.state == CallState.ENDED || call.state == CallState.FAILED) {
+        // Not `call.answering`: SipEngine.answer() sets that flag before delegating
+        // here to stop a second tap, so testing it rejects every answer.
+        if (call.answered || call.state == CallState.ENDED || call.state == CallState.FAILED) {
             return
         }
         call.answering = true
         scope.launch(Dispatchers.IO) {
             try {
                 answerInternal(call, invite)
+            } catch (t: Throwable) {
+                if (t is kotlin.coroutines.cancellation.CancellationException) throw t
+                // A media failure (AudioRecord/AudioTrack/MediaCodec SecurityException or
+                // codec init error) must surface as a call error, never leave the call
+                // RINGING with the UI stuck on "Connecting…".
+                Log.e("JioCall", "answering ${call.remoteNumber} failed: ${t.message}", t)
+                call.answering = false
+                if (call.state != CallState.ENDED && call.state != CallState.FAILED) {
+                    endWithError(call, "Cannot start media: ${t.message ?: t.javaClass.simpleName}")
+                } else {
+                    notify(call)
+                }
             } finally {
                 call.answering = false
             }
@@ -603,30 +764,40 @@ class SipAccount(
         if (remote == null) {
             if (sdpOffer.isNotBlank()) {
                 Log.w("JioCall", "answering ${call.remoteNumber}: unreadable SDP offer")
-                reply(invite, 488, "Not Acceptable Here", call.localTag)
+                replyFinal(invite, 488, "Not Acceptable Here", call.localTag)
                 endCall(call, "Unreadable SDP offer")
                 return
             }
-            val body = Sdp.offer(address, media.port, preferred, System.currentTimeMillis())
+            val body = Sdp.offer(
+                address,
+                media.port,
+                preferred,
+                System.currentTimeMillis(),
+                videoPort = if (call.wantVideo) videoFor(call).also { it.prepareFor("0.0.0.0") }.port else 0,
+                videoDirection = if (call.cameraOn) "sendrecv" else "recvonly",
+            )
             Log.i("JioCall", "answering ${call.remoteNumber}: the INVITE held no offer, ours goes in the 200 OK")
-            reply(invite, 200, "OK", call.localTag, body, "application/sdp")
+            reply(invite, 200, "OK", call.localTag, body, "application/sdp", sessionExpires = invite.header("Session-Expires"))
             call.startedAt = System.currentTimeMillis()
             call.state = CallState.ACTIVE
             if (settings().autoRecord && !call.recording) startRecording(call)
+            updateSessionTimer(call, invite)
             notify(call)
             return
         }
         val plan = planMedia(remote, preferred, null, signallingHost())
+        val remoteVideo = Sdp.parseVideo(sdpOffer)
         if (plan == null) {
             Log.w("JioCall", "answering ${call.remoteNumber}: no common codec (offered=${remote.codecs})")
-            reply(invite, 488, "Not Acceptable Here", call.localTag)
+            replyFinal(invite, 488, "Not Acceptable Here", call.localTag)
             endCall(call, "No common audio codec")
             return
         }
-        val body = Sdp.createAnswer(sdpOffer, address, media.port, plan, System.currentTimeMillis())
+        val videoOffer = videoAnswer(call, remoteVideo)
+        val body = Sdp.createAnswer(sdpOffer, address, media.port, plan, System.currentTimeMillis(), videoOffer)
         if (body == null) {
             Log.w("JioCall", "answering ${call.remoteNumber}: the offer cannot be answered")
-            reply(invite, 488, "Not Acceptable Here", call.localTag)
+            replyFinal(invite, 488, "Not Acceptable Here", call.localTag)
             endCall(call, "No common audio codec")
             return
         }
@@ -635,6 +806,9 @@ class SipAccount(
         }
         // Open sound device and punch NAT before sending 200 OK (matches pjsua's answer())
         startMedia(call, plan)
+        if (videoOffer != null && videoOffer.port > 0) {
+            scope.launch(Dispatchers.IO) { startVideo(call, remoteVideo) }
+        }
         Log.i(
             "JioCall",
             "answering ${call.remoteNumber}: ${plan.codec.mime} pt=${plan.payloadType} " +
@@ -643,12 +817,13 @@ class SipAccount(
         // Retain call.pendingInvite until ACK arrives so retransmitted initial INVITEs
         // can re-send 200 OK per RFC 3261 §17.2.1; ACK and teardown clear it.
         recordTerminatedInvite(call.callId, 487, "Call Already Answered", call.localTag)
-        reply(invite, 200, "OK", call.localTag, body, "application/sdp")
+        reply(invite, 200, "OK", call.localTag, body, "application/sdp", sessionExpires = invite.header("Session-Expires"))
         call.startedAt = System.currentTimeMillis()
         call.state = CallState.ACTIVE
         if (settings().autoRecord && !call.recording) {
             startRecording(call)
         }
+        updateSessionTimer(call, invite)
         notify(call)
     }
 
@@ -673,7 +848,7 @@ class SipAccount(
                     call.pendingInvite.also { call.pendingInvite = null }
                 }
                 recordTerminatedInvite(call.callId, 603, "Decline", call.localTag)
-                invite?.let { reply(it, 603, "Decline", call.localTag) }
+                invite?.let { replyFinal(it, 603, "Decline", call.localTag) }
                 endCall(call, "Declined")
             }
 
@@ -690,6 +865,48 @@ class SipAccount(
         if (terminatedInvites.size > 64) {
             terminatedInvites.entries.removeIf { now - it.value.atMs > 60_000L }
         }
+    }
+
+    /**
+     * Sends a final non-2xx response to an INVITE and keeps retransmitting it
+     * (RFC 3261 §17.2.1, timer G) until the caller ACKs. Without this a single
+     * lost 603/486 leaves the remote transaction retransmitting INVITEs for
+     * 32 s and the caller shows "call failed" instead of "declined".
+     */
+    private fun replyFinal(
+        request: SipMessage,
+        code: Int,
+        reason: String,
+        toTag: String,
+        extraContact: String? = null,
+    ) {
+        reply(request, code, reason, toTag, extraContact = extraContact)
+        if (code !in 300..699) return
+        val callId = request.callId()
+        if (callId.isBlank()) return
+        finalResponseRetransmitJobs.remove(callId)?.cancel()
+        finalResponseRetransmitJobs[callId] = scope.launch {
+            val myJob = kotlin.coroutines.coroutineContext[Job]
+            var interval = 500L
+            var waited = 0L
+            try {
+                while (waited < 32_000L) {
+                    delay(interval)
+                    waited += interval
+                    reply(request, code, reason, toTag, extraContact = extraContact)
+                    interval = (interval * 2).coerceAtMost(4_000L)
+                }
+            } finally {
+                if (finalResponseRetransmitJobs[callId] === myJob) {
+                    finalResponseRetransmitJobs.remove(callId)
+                }
+            }
+        }
+    }
+
+    /** Stops timer-G retransmission once the peer ACKs the final response. */
+    private fun cancelFinalResponseRetransmit(callId: String) {
+        finalResponseRetransmitJobs.remove(callId)?.cancel()
     }
 
     fun setMuted(call: SipCall, muted: Boolean) {
@@ -772,6 +989,314 @@ class SipAccount(
                 buildDialogRequest("INVITE", target, call, body, branchOverride = call.holdBranch)
             }
             transport?.send(request)
+        }
+    }
+
+    // ------------------------------------------------------------------ video
+
+    private fun videoFor(call: SipCall): VideoMedia =
+        call.videoMedia ?: VideoMedia(context).also { call.videoMedia = it }
+
+    /**
+     * The `m=video` line every mid-dialog offer has to carry once the call has
+     * video. A session refresh (RFC 4028) or rehome re-INVITE that offers audio
+     * only renegotiates the stream away, and the call falls back to audio with
+     * the camera switched off — exactly what a working video call must not do.
+     */
+    private fun dialogVideoLine(call: SipCall): Pair<Int, String> {
+        val video = call.videoMedia ?: return 0 to "sendrecv"
+        if (!call.videoActive && !call.wantVideo) return 0 to "sendrecv"
+        val direction = when {
+            call.onHold -> "inactive"
+            call.cameraOn -> "sendrecv"
+            else -> "recvonly"
+        }
+        return video.port to direction
+    }
+
+    /**
+     * The video half of an SDP answer: the port 0 line when video is not
+     * wanted or the peer's line is disabled, otherwise our RTP port with the
+     * direction mirrored from the offer (RFC 3264 §6.1).
+     */
+    private fun videoAnswer(call: SipCall, remote: Sdp.VideoRemote?): Sdp.VideoAnswer? {
+        if (remote == null) return null
+        if (!call.wantVideo || !remote.usable) {
+            return Sdp.VideoAnswer(port = 0, payloadType = remote.h264Pt ?: H264.PT)
+        }
+        val video = videoFor(call)
+        video.prepareFor(remote.address)
+        if (video.port == 0) return Sdp.VideoAnswer(port = 0)
+        call.videoPayloadType = remote.h264Pt ?: H264.PT
+        call.videoPendingRemote = remote
+        val direction = when {
+            remote.sendOnly -> "recvonly"
+            remote.recvOnly -> if (call.cameraOn) "sendonly" else "inactive"
+            !call.cameraOn -> "recvonly"
+            else -> "sendrecv"
+        }
+        return Sdp.VideoAnswer(video.port, call.videoPayloadType, direction)
+    }
+
+    /** Starts (or retargets) the call's video against the peer's current video SDP. */
+    private fun startVideo(call: SipCall, remote: Sdp.VideoRemote?) {
+        if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
+        if (remote != null) {
+            call.videoLinePresent = true
+            if (remote.usable) {
+                call.earlyVideoDroppedBeforeConfirm = false
+                call.videoOfferedByPeer = true
+                call.videoPendingRemote = remote
+            } else if (!call.answered && call.outgoing && call.offerVideoInInvite && call.wantVideo) {
+                call.earlyVideoDroppedBeforeConfirm = true
+                call.videoPendingRemote = null
+                if (call.videoActive) stopVideo(call)
+                notify(call)
+            } else {
+                // Re-offering a stream the answer disabled is what made Jio
+                // answer 488 and left the call silent, so stop here and stay
+                // audio-only for this dialog.
+                call.videoRefused = true
+                call.wantVideo = false
+                call.cameraOn = false
+                call.videoPendingRemote = null
+                if (call.videoActive) stopVideo(call)
+                Log.i("JioCall", "video refused by ${call.remoteNumber}: continuing audio-only")
+                notify(call)
+            }
+        }
+        val pending = call.videoPendingRemote ?: return
+        if (!pending.usable || !call.wantVideo) return
+        val video = call.videoMedia ?: return
+        val send = !pending.recvOnly && call.cameraOn
+        val receive = !pending.sendOnly
+        val same = call.videoActive && call.videoRemoteHost == pending.address &&
+            call.videoRemotePort == pending.port
+        call.videoRemoteHost = pending.address
+        call.videoRemotePort = pending.port
+        if (!same) {
+            video.start(pending.address, pending.port, call.videoPayloadType, send, receive)
+        }
+        video.setCameraOn(send)
+        call.videoActive = true
+        call.videoSending = send
+        call.videoReceiving = receive
+        Log.i(
+            "JioCall",
+            "video for ${call.remoteNumber}: peer=${pending.address}:${pending.port} " +
+                "pt=${call.videoPayloadType} send=$send receive=$receive",
+        )
+        notify(call)
+    }
+
+    private fun stopVideo(call: SipCall) {
+        call.videoMedia?.stop()
+        call.videoMedia = null
+        call.videoActive = false
+        call.videoSending = false
+        call.videoReceiving = false
+        call.videoUpgradePendingByPeer = false
+    }
+
+    /** Switches a video call back to audio-only (declines or stops the peer video upgrade). */
+    fun disableVideo(call: SipCall) {
+        if (!call.answered) return
+        call.videoUpgradePendingByPeer = false
+        pjsip?.let {
+            it.disableVideo(call)
+            return
+        }
+        val hadLine = call.videoLinePresent || call.videoPendingRemote != null || call.videoActive
+        call.wantVideo = false
+        call.cameraOn = false
+        stopVideo(call)
+        call.videoLinePresent = false
+        notify(call)
+        if (hadLine) {
+            sendVideoUpdate(call, includeDisabledLine = true)
+        }
+    }
+
+    /** Turns the camera on or off, adding video to an audio call when needed. */
+    fun setCamera(call: SipCall, on: Boolean) {
+        if (!call.answered) return
+        pjsip?.let {
+            it.setCamera(call, on)
+            return
+        }
+        call.cameraOn = on
+        // An explicit tap is the only way to retry a stream the peer rejected.
+        if (on) {
+            call.videoRefused = false
+            call.videoUpgradePendingByPeer = false
+        }
+        if (call.videoActive) {
+            call.videoMedia?.setCameraOn(on)
+            call.videoSending = on
+        } else {
+            call.wantVideo = true
+        }
+        notify(call)
+        sendVideoReInvite(call)
+    }
+
+    /** Re-offers video: turns a rejected line on, or flips it between sendrecv and recvonly. */
+    private fun sendVideoReInvite(call: SipCall) {
+        if (call.videoRefused) {
+            Log.i("JioCall", "video re-offer skipped for ${call.remoteNumber}: already refused")
+            return
+        }
+        sendVideoUpdate(call, includeDisabledLine = false)
+    }
+
+    private fun sendVideoUpdate(call: SipCall, includeDisabledLine: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            val media = call.media ?: return@launch
+            if (call.state != CallState.ACTIVE && call.state != CallState.HELD) return@launch
+            val body = if (includeDisabledLine) {
+                val address = media.preferredLocalAddress() ?: advertisedAddress(media)
+                val offered = call.activeCodec?.let { listOf(it) } ?: CodecSupport.offer(settings().codecs())
+                Sdp.offer(address, media.port, offered, System.currentTimeMillis()) +
+                    Sdp.videoSection(address, 0, call.videoPayloadType, "inactive")
+            } else {
+                val video = videoFor(call)
+                video.prepareFor(call.videoRemoteHost.ifBlank { "0.0.0.0" })
+                val address = media.preferredLocalAddress() ?: advertisedAddress(media)
+                val offered = call.activeCodec?.let { listOf(it) } ?: CodecSupport.offer(settings().codecs())
+                Sdp.offer(
+                    address,
+                    media.port,
+                    offered,
+                    System.currentTimeMillis(),
+                    videoPort = video.port,
+                    videoDirection = if (call.cameraOn) "sendrecv" else "recvonly",
+                )
+            }
+            val target = call.remoteTarget.ifEmpty { call.remoteUri }
+            val request = synchronized(call) {
+                call.dialogCseq += 1
+                call.videoCseq = call.dialogCseq
+                call.videoBranch = "z9hG4bK${randomTag(12)}"
+                call.videoOfferIsUpdate = true
+                buildDialogRequest("UPDATE", target, call, body, branchOverride = call.videoBranch)
+            }
+            transport?.send(request)
+            Log.i(
+                "JioCall",
+                if (includeDisabledLine) {
+                    "video disabled UPDATE for ${call.remoteNumber} (back to audio-only)"
+                } else {
+                    "video UPDATE for ${call.remoteNumber} (camera=${call.cameraOn})"
+                },
+            )
+        }
+    }
+
+    // --------------------------------------------------------- session timer
+
+    /**
+     * RFC 4028: our INVITE advertises `Supported: timer`, so the network answers
+     * with a `Session-Expires` and expects the refresher to re-INVITE before it
+     * runs out. Nothing did, so the P-CSCF sent BYE and a perfectly healthy call
+     * died mid-conversation (usually at the 30-minute mark).
+     */
+    private fun updateSessionTimer(call: SipCall, message: SipMessage) {
+        val raw = message.header("Session-Expires") ?: return
+        val seconds = Regex("(\\d+)").find(raw)?.groupValues?.get(1)?.toIntOrNull() ?: return
+        if (seconds <= 0) return
+        val refresher = Regex("refresher\\s*=\\s*(uac|uas)", RegexOption.IGNORE_CASE)
+            .find(raw)?.groupValues?.get(1)?.lowercase()
+        call.sessionExpiresSec = seconds
+        call.sessionTimerOurs = refresher != "uas"
+        if (call.sessionTimerOurs) {
+            armSessionRefresh(call)
+        } else {
+            call.sessionTimerJob?.cancel()
+            call.sessionTimerJob = null
+        }
+    }
+
+    /** Schedules our refresh at half the expiry, as RFC 4028 §7.4 recommends. */
+    private fun armSessionRefresh(call: SipCall, delayMs: Long? = null) {
+        call.sessionTimerJob?.cancel()
+        call.sessionTimerJob = null
+        if (!call.sessionTimerOurs || call.sessionExpiresSec <= 0) return
+        val wait = delayMs ?: sessionRefreshOverrideMs
+            ?: ((call.sessionExpiresSec / 2L).coerceAtLeast(90L) * 1_000L)
+        call.sessionTimerJob = scope.launch {
+            delay(wait)
+            if (call.state != CallState.ACTIVE && call.state != CallState.HELD) return@launch
+            if (calls.containsKey(call.callId)) sendSessionRefresh(call)
+        }
+    }
+
+    /** The re-INVITE that keeps an RFC 4028 session from expiring. */
+    private fun sendSessionRefresh(call: SipCall) {
+        sendDialogReInvite(call, withSessionTimer = true, why = "session refresh")
+    }
+
+    /**
+     * A re-INVITE inside the dialog. Two uses: keeping an RFC 4028 session
+     * alive, and moving a call onto a fresh signalling connection after the one
+     * the dialog was set up on died (the media gateway tears the session down
+     * about fifteen seconds later, so this has to be quick).
+     */
+    private fun sendDialogReInvite(call: SipCall, withSessionTimer: Boolean, why: String) {
+        val media = call.media ?: return
+        val connection = transport?.takeIf { !it.isClosed() } ?: run {
+            if (withSessionTimer) {
+                armSessionRefresh(call, delayMs = 15_000L)
+            } else {
+                // No connection yet: rehome once the re-registration lands.
+                call.dialogOrphaned = true
+            }
+            return
+        }
+        val address = media.preferredLocalAddress() ?: advertisedAddress(media)
+        val offered = call.activeCodec?.let { listOf(it) } ?: CodecSupport.offer(settings().codecs())
+        val (videoPort, videoDirection) = dialogVideoLine(call)
+        val body = Sdp.offer(
+            address,
+            media.port,
+            offered,
+            System.currentTimeMillis(),
+            videoPort = videoPort,
+            videoDirection = videoDirection,
+        ).let { if (call.onHold) it.replace("a=sendrecv", "a=sendonly") else it }
+        val target = call.remoteTarget.ifEmpty { call.remoteUri }
+        val request = synchronized(call) {
+            call.dialogCseq += 1
+            call.sessionCseq = call.dialogCseq
+            call.sessionBranch = "z9hG4bK${randomTag(12)}"
+            buildDialogRequest(
+                "INVITE",
+                target,
+                call,
+                body,
+                branchOverride = call.sessionBranch,
+                sessionExpiresSec = call.sessionExpiresSec.takeIf { withSessionTimer },
+            )
+        }
+        if (request.isEmpty() || !connection.send(request)) {
+            call.sessionCseq = 0L
+            call.sessionBranch = ""
+            if (withSessionTimer) {
+                armSessionRefresh(call, delayMs = 15_000L)
+            } else {
+                call.dialogOrphaned = true
+            }
+            return
+        }
+        Log.i(
+            "JioCall",
+            "$why re-INVITE for ${call.remoteNumber}" +
+                if (withSessionTimer) " (${call.sessionExpiresSec}s)" else "",
+        )
+        if (!withSessionTimer) return
+        // An unanswered refresh must not stop the next attempt.
+        call.sessionTimerJob = scope.launch {
+            delay(30_000L)
+            if (call.sessionCseq > 0L) armSessionRefresh(call, delayMs = 30_000L)
         }
     }
 
@@ -949,6 +1474,8 @@ class SipAccount(
                 }
                 publish(RegState.REGISTERED, null, message.statusCode)
                 scheduleRefresh()
+                // Calls that lost their connection get their dialog moved onto this one.
+                rehomeOrphanedDialogs()
             }
 
             else -> {
@@ -1018,12 +1545,74 @@ class SipAccount(
             if (call.outgoing && call.state == CallState.DIALING && !call.confirmed && !call.hasEarlyMedia && call.recoveryAttempts == 0) {
                 startedCallRecovery = true
                 recoverAndRetryOutgoingCall(call, forceCredentialRenew = account.provisioning != null)
+            } else if (call.answered) {
+                // The signalling connection died (an SBC recycling its TLS sockets is
+                // routine). The conversation runs over its own RTP session, so hanging
+                // up here is what used to cut healthy calls mid-sentence: keep the call
+                // and only end it once the far end stops sending media too.
+                Log.i("JioCall", "signalling lost during call to ${call.remoteNumber} ($reason); keeping the call")
+                call.dialogOrphaned = true
+                watchCallMediaAfterTransportLoss(call)
             } else {
                 endCall(call, reason)
             }
         }
         if (!startedCallRecovery) {
-            scheduleRestart()
+            // A live dialog cannot wait out the backoff: the media gateway kills
+            // the session about fifteen seconds after the signalling flow dies,
+            // so reconnect at once and re-home the dialog on the new connection.
+            reconnectNowForLiveCall()
+        }
+    }
+
+    private fun reconnectNowForLiveCall() {
+        if (!account.enabled) return
+        synchronized(stateLock) {
+            failures = 0
+            restartJob?.cancel()
+            restartJob = null
+        }
+        scope.launch(Dispatchers.IO) {
+            if (transport == null || transport?.isClosed() == true) start()
+        }
+    }
+
+    /** Sends a re-INVITE that moves a live dialog onto the current connection. */
+    private fun rehomeOrphanedDialogs() {
+        val orphaned = calls.values.filter { it.dialogOrphaned && it.answered }
+        for (call in orphaned) {
+            call.dialogOrphaned = false
+            Log.i("JioCall", "re-homing the call to ${call.remoteNumber} on the new signalling connection")
+            sendDialogReInvite(call, withSessionTimer = false, why = "re-home")
+        }
+    }
+
+    /**
+     * A call whose signalling connection vanished can still be talking over RTP.
+     * While inbound frames keep arriving the call stays up; once they stop (the
+     * operator really did tear the session down) it ends instead of hanging
+     * silently forever.
+     */
+    private fun watchCallMediaAfterTransportLoss(call: SipCall) {
+        scope.launch {
+            var waited = 0L
+            while (waited < 120_000L) {
+                delay(5_000L)
+                waited += 5_000L
+                if (call.state != CallState.ACTIVE && call.state != CallState.HELD) return@launch
+                if (!calls.containsKey(call.callId)) return@launch
+                val media = call.media ?: return@launch
+                val lastInbound = media.lastInboundAtMs()
+                val silentFor = if (lastInbound > 0L) elapsedOrWallMs() - lastInbound else waited
+                if (silentFor >= 30_000L) {
+                    Log.i(
+                        "JioCall",
+                        "call ${call.remoteNumber}: no media for ${silentFor / 1000}s after the signalling loss; ending",
+                    )
+                    endCall(call, "Connection lost")
+                    return@launch
+                }
+            }
         }
     }
 
@@ -1169,17 +1758,21 @@ class SipAccount(
             when (message.method) {
                 "INVITE" -> onInvite(message)
                 "UPDATE" -> onUpdate(message)
-                "ACK" -> calls[message.callId()]?.let { call ->
-                    call.confirmed = true
-                    synchronized(call) { call.pendingInvite = null }
-                    if (call.startedAt == 0L) call.startedAt = System.currentTimeMillis()
-                    if (message.body.isNotBlank()) {
-                        negotiateAndStart(call, message.body)
-                    } else if (call.reInvitePendingOffer && !call.onHold) {
-                        scope.launch(Dispatchers.IO) { call.media?.resumeMedia() }
+                "ACK" -> {
+                    // The caller acknowledged a final response: stop timer-G retransmission.
+                    cancelFinalResponseRetransmit(message.callId())
+                    calls[message.callId()]?.let { call ->
+                        call.confirmed = true
+                        synchronized(call) { call.pendingInvite = null }
+                        if (call.startedAt == 0L) call.startedAt = System.currentTimeMillis()
+                        if (message.body.isNotBlank()) {
+                            negotiateAndStart(call, message.body)
+                        } else if (call.reInvitePendingOffer && !call.onHold) {
+                            scope.launch(Dispatchers.IO) { call.media?.resumeMedia() }
+                        }
+                        call.reInvitePendingOffer = false
+                        notify(call)
                     }
-                    call.reInvitePendingOffer = false
-                    notify(call)
                 }
 
                 "BYE" -> {
@@ -1242,8 +1835,17 @@ class SipAccount(
                 if (message.statusCode >= 100) call.gotSipResponse = true
                 val respondingCseq = message.cseq()
                 val isHoldReInvite = respondingCseq == call.holdCseq && call.holdCseq > 0
+                val isVideoReInvite = respondingCseq == call.videoCseq && call.videoCseq > 0
+                val isSessionReInvite = respondingCseq == call.sessionCseq && call.sessionCseq > 0
                 when {
                 message.statusCode == 401 || message.statusCode == 407 -> {
+                    if (isSessionReInvite) {
+                        sendNon2xxAck(call, message, cseqOverride = respondingCseq, branchOverride = call.sessionBranch)
+                        call.sessionCseq = 0L
+                        call.sessionBranch = ""
+                        armSessionRefresh(call, delayMs = 30_000L)
+                        return
+                    }
                     if (isHoldReInvite) {
                         sendNon2xxAck(call, message, cseqOverride = respondingCseq, branchOverride = call.holdBranch)
                         revertFailedHold(call)
@@ -1283,7 +1885,10 @@ class SipAccount(
                     if (call.remoteTag.isNullOrEmpty()) {
                         call.remoteTag = message.toTag()
                     }
-                    message.header("Contact")?.let { call.remoteTarget = contactUri(it) }
+                    message.header("Contact")?.let {
+                        call.remoteTarget = contactUri(it)
+                        if (hasVideoContactCapability(it)) call.remoteContactHasVideo = true
+                    }
                     val rseq = message.header("RSeq")
                     if (rseq != null) {
                         sendPrack(call, message, rseq)
@@ -1302,7 +1907,43 @@ class SipAccount(
                     if (call.remoteTag.isNullOrEmpty()) {
                         call.remoteTag = message.toTag()
                     }
-                    message.header("Contact")?.let { call.remoteTarget = contactUri(it) }
+                    message.header("Contact")?.let {
+                        call.remoteTarget = contactUri(it)
+                        if (hasVideoContactCapability(it)) {
+                            call.remoteContactHasVideo = true
+                        } else if (!isVideoReInvite && !isHoldReInvite && !isSessionReInvite) {
+                            call.remoteContactHasVideo = false
+                        }
+                    }
+                    if (isSessionReInvite) {
+                        // RFC 4028 refresh: an ordinary re-INVITE whose only job is
+                        // keeping the dialog alive past the session expiry.
+                        sendAckForReInvite(call, message, respondingCseq)
+                        call.sessionCseq = 0L
+                        call.sessionBranch = ""
+                        if (message.body.isNotBlank()) negotiateAndStart(call, message.body)
+                        updateSessionTimer(call, message)
+                        notify(call)
+                        return
+                    }
+                    if (isVideoReInvite) {
+                        // Our video re-offer was answered: apply the peer's video line.
+                        sendAckForReInvite(call, message, respondingCseq)
+                        call.videoCseq = 0L
+                        call.videoBranch = ""
+                        val remoteVideo = if (message.body.isNotBlank()) Sdp.parseVideo(message.body) else null
+                        if (remoteVideo != null && !remoteVideo.usable) {
+                            Log.i("JioCall", "video refused by ${call.remoteNumber} (m=video 0)")
+                            call.videoRefused = true
+                            call.wantVideo = false
+                            call.cameraOn = false
+                            stopVideo(call)
+                        } else if (remoteVideo != null) {
+                            startVideo(call, remoteVideo)
+                        }
+                        notify(call)
+                        return
+                    }
                     if (isHoldReInvite) {
                         // Re-INVITE for hold/unhold: send ACK using the dialog CSeq,
                         // then update audio if SDP is present.  Do NOT change call state
@@ -1322,6 +1963,7 @@ class SipAccount(
                     } else {
                         // Initial INVITE 200 OK
                         sendAck(call, message)
+                        updateSessionTimer(call, message)
                         call.state = if (call.onHold) CallState.HELD else CallState.ACTIVE
                         if (call.startedAt == 0L) {
                             call.startedAt = System.currentTimeMillis()
@@ -1333,10 +1975,54 @@ class SipAccount(
                             startRecording(call)
                         }
                         notify(call)
+                        val recoverDirectVideo = call.outgoing &&
+                            call.offerVideoInInvite &&
+                            call.wantVideo &&
+                            !call.videoActive &&
+                            !call.videoRefused &&
+                            !call.directVideoRecoveryAttempted &&
+                            ((message.body.isBlank() && call.earlyVideoDroppedBeforeConfirm) || call.remoteContactHasVideo)
+                        if (recoverDirectVideo ||
+                            (call.wantVideo && !call.videoActive && !call.offerVideoInInvite && !call.videoRefused)
+                        ) {
+                            // Re-enable video if the call was placed audio-only or if early
+                            // UPDATE dropped early-media video before 200 OK while peer Contact
+                            // still advertises video (or 200 OK itself carried no SDP).
+                            if (recoverDirectVideo) call.directVideoRecoveryAttempted = true
+                            sendVideoReInvite(call)
+                        }
                     }
                 }
 
                 message.statusCode >= 300 -> {
+                    if (isSessionReInvite) {
+                        sendNon2xxAck(call, message, cseqOverride = respondingCseq, branchOverride = call.sessionBranch)
+                        call.sessionCseq = 0L
+                        call.sessionBranch = ""
+                        Log.w(
+                            "JioCall",
+                            "session refresh for ${call.remoteNumber} failed (${message.statusCode} ${message.reason})",
+                        )
+                        if (message.statusCode in setOf(405, 481, 501)) {
+                            // This network does not take a re-INVITE for refreshes; stop
+                            // promising timer support instead of chasing the expiry.
+                            call.sessionTimerOurs = false
+                            call.sessionTimerJob?.cancel()
+                            call.sessionTimerJob = null
+                        } else {
+                            armSessionRefresh(call, delayMs = 30_000L)
+                        }
+                        return
+                    }
+                    if (isVideoReInvite) {
+                        sendNon2xxAck(call, message, cseqOverride = respondingCseq, branchOverride = call.videoBranch)
+                        call.videoCseq = 0L
+                        call.videoBranch = ""
+                        Log.w("JioCall", "video re-INVITE failed (${message.statusCode} ${message.reason}); keeping audio")
+                        call.wantVideo = call.videoActive
+                        notify(call)
+                        return
+                    }
                     if (isHoldReInvite) {
                         sendNon2xxAck(call, message, cseqOverride = respondingCseq, branchOverride = call.holdBranch)
                         Log.w("JioCall", "Hold re-INVITE failed (${message.statusCode} ${message.reason}); keeping call alive")
@@ -1345,6 +2031,7 @@ class SipAccount(
                     }
                     ToneGenerator.stopRingback()
                     sendNon2xxAck(call, message)
+                    call.failureCode = message.statusCode
                     if (message.statusCode == 403 &&
                         call.outgoing &&
                         call.state == CallState.DIALING &&
@@ -1356,6 +2043,10 @@ class SipAccount(
                         recoverAndRetryOutgoingCall(call, forceCredentialRenew = account.provisioning != null)
                         return
                     }
+                    // A video call the network refuses before it connects (488
+                    // Not Acceptable Here: the destination has no video) is
+                    // redialled as a voice call by SipEngine, so asking for video
+                    // never costs the call itself.
                     if (message.statusCode == 486 || message.statusCode == 600 || message.statusCode == 480) {
                         ToneGenerator.playBusyTone()
                     }
@@ -1370,7 +2061,32 @@ class SipAccount(
 
             "CANCEL" -> Unit
             "PRACK" -> Unit
-            "UPDATE" -> Unit
+            "UPDATE" -> {
+                // Our own video offer, answered: Jio accepts a video line in an
+                // UPDATE (the flow RusTone's operator test records), not in a
+                // re-INVITE, which comes back 488.
+                if (call.videoOfferIsUpdate && message.cseq() == call.videoCseq && call.videoCseq > 0) {
+                    call.videoOfferIsUpdate = false
+                    call.videoCseq = 0L
+                    call.videoBranch = ""
+                    if (message.statusCode in 200..299) {
+                        val remoteVideo = if (message.body.isNotBlank()) Sdp.parseVideo(message.body) else null
+                        if (remoteVideo == null || !remoteVideo.usable) {
+                            Log.i("JioCall", "video refused by ${call.remoteNumber} (m=video 0)")
+                            call.videoRefused = true
+                            call.wantVideo = false
+                            call.cameraOn = false
+                            stopVideo(call)
+                        } else {
+                            startVideo(call, remoteVideo)
+                        }
+                    } else {
+                        Log.w("JioCall", "video UPDATE failed (${message.statusCode} ${message.reason}); keeping audio")
+                        call.wantVideo = call.videoActive
+                    }
+                    notify(call)
+                }
+            }
         }
     }
 
@@ -1378,12 +2094,24 @@ class SipAccount(
         val incomingCallId = message.callId()
         val existing = calls[incomingCallId]
         if (existing != null) {
+            // RFC 3261 §8.2.2.2: an INVITE with the same Call-ID but a different
+            // Via branch is a merged/forked request, not a retransmission. Sending
+            // 200 OK to it (or treating it as a re-INVITE) creates a second dialog.
+            val inviteBranch = message.branch()
+            val isInitialInvite = message.cseq() == existing.inviteCseq
+            if (isInitialInvite && !inviteBranch.isNullOrEmpty() &&
+                !existing.inviteBranch.isNullOrEmpty() && inviteBranch != existing.inviteBranch
+            ) {
+                Log.i("JioCall", "Rejecting forked INVITE for $incomingCallId (branch $inviteBranch)")
+                replyFinal(message, 482, "Loop Detected", existing.localTag)
+                return
+            }
             if (!existing.answered && !existing.outgoing) {
                 // Retransmitted initial INVITE while ringing: never treat as re-INVITE (which sends 200 OK!)
                 if (!existing.answering) {
                     reply(message, 180, "Ringing", existing.localTag)
                 }
-            } else if (!existing.outgoing && !existing.confirmed && message.cseq() == existing.inviteCseq && existing.answered) {
+            } else if (!existing.outgoing && !existing.confirmed && isInitialInvite && existing.answered) {
                 // Retransmitted initial INVITE while our 200 OK awaits ACK (RFC 3261 §17.2.1)
                 retransmitOk(existing)
             } else {
@@ -1395,7 +2123,7 @@ class SipAccount(
         val prevTerminated = terminatedInvites[incomingCallId]
         if (prevTerminated != null && System.currentTimeMillis() - prevTerminated.atMs <= 60_000L) {
             Log.i("JioCall", "Ignoring retransmitted/forked INVITE for ended call $incomingCallId -> ${prevTerminated.code}")
-            reply(message, prevTerminated.code, prevTerminated.reason, prevTerminated.localTag)
+            replyFinal(message, prevTerminated.code, prevTerminated.reason, prevTerminated.localTag)
             return
         }
 
@@ -1403,7 +2131,7 @@ class SipAccount(
         if (settings().dnd) {
             val tag = randomTag(8)
             recordTerminatedInvite(incomingCallId, 486, "Do Not Disturb", tag)
-            reply(message, 486, "Do Not Disturb", tag)
+            replyFinal(message, 486, "Do Not Disturb", tag)
             return
         }
 
@@ -1420,7 +2148,7 @@ class SipAccount(
             }
             val tag = randomTag(8)
             recordTerminatedInvite(incomingCallId, 302, "Moved Temporarily", tag)
-            reply(message, 302, "Moved Temporarily", tag, extraContact = "<$forwardTarget>")
+            replyFinal(message, 302, "Moved Temporarily", tag, extraContact = "<$forwardTarget>")
             return
         }
 
@@ -1429,7 +2157,7 @@ class SipAccount(
         if (hasActiveCall && !settings().callWaiting) {
             val tag = randomTag(8)
             recordTerminatedInvite(incomingCallId, 486, "Busy Here", tag)
-            reply(message, 486, "Busy Here", tag)
+            replyFinal(message, 486, "Busy Here", tag)
             return
         }
         val pai = message.header("P-Asserted-Identity")
@@ -1447,7 +2175,10 @@ class SipAccount(
             remoteTarget = message.headerAny("Contact", "m")?.let { contactUri(it) } ?: message.requestUri
             pendingInvite = message
             if (message.body.isNotBlank()) latestRemoteSdp = message.body
+            videoOfferedByPeer = Sdp.parseVideo(message.body)?.usable == true
+            videoLinePresent = Sdp.parseVideo(message.body) != null
             inviteCseq = message.cseq()
+            inviteBranch = message.branch()
             dialogCseq = message.cseq()
             media = RtpAudio(context, transport?.localIp.orEmpty())
         }
@@ -1473,10 +2204,19 @@ class SipAccount(
             // the peer completes the offer/answer exchange in ACK.
             val address = media.preferredLocalAddress() ?: advertisedAddress(media)
             val offered = call.activeCodec?.let { listOf(it) } ?: CodecSupport.offer(settings().codecs())
-            val offerBody = Sdp.offer(address, media.port, offered, System.currentTimeMillis())
-                .let { if (call.onHold) it.replace("a=sendrecv", "a=sendonly") else it }
+            // Offerless re-INVITE: our offer carries video as well, otherwise the
+            // peer's answer renegotiates it away.
+            val (videoPort, videoDirection) = dialogVideoLine(call)
+            val offerBody = Sdp.offer(
+                address,
+                media.port,
+                offered,
+                System.currentTimeMillis(),
+                videoPort = videoPort,
+                videoDirection = videoDirection,
+            ).let { if (call.onHold) it.replace("a=sendrecv", "a=sendonly") else it }
             call.reInvitePendingOffer = true
-            reply(message, 200, "OK", call.localTag, offerBody, "application/sdp")
+            reply(message, 200, "OK", call.localTag, offerBody, "application/sdp", sessionExpires = message.header("Session-Expires"))
             return
         }
         call.latestRemoteSdp = message.body
@@ -1491,15 +2231,33 @@ class SipAccount(
         // Keep the framing the stream is already running with once the call
         // is up: an answer that changes it mid-call garbles both directions.
         val align = if (call.answered) media.amrOctetAligned else Sdp.negotiateAmrAlignment(message.body, preferred)
+        val remoteVideo = Sdp.parseVideo(message.body)
+        if (call.answered && remoteVideo?.usable == true && !call.wantVideo && !call.videoActive) {
+            // Peer requested to switch this audio call to video: accept their stream
+            // while keeping our local camera off until the user turns it on (RusTone behavior).
+            call.wantVideo = true
+            call.cameraOn = false
+            call.videoRefused = false
+            call.videoOfferedByPeer = true
+            call.videoUpgradePendingByPeer = true
+        }
         val plan = planMedia(offer, preferred, align, signallingHost())
-        val answer = plan?.let { Sdp.createAnswer(message.body, address, media.port, it, System.currentTimeMillis()) }
+        val answer = plan?.let {
+            Sdp.createAnswer(
+                message.body, address, media.port, it, System.currentTimeMillis(),
+                videoAnswer(call, remoteVideo),
+            )
+        }
         if (plan == null || answer == null) {
             Log.w("JioCall", "re-INVITE for ${call.remoteNumber}: no common codec (offered=${offer.codecs})")
             reply(message, 488, "Not Acceptable Here", call.localTag)
             return
         }
-        reply(message, 200, "OK", call.localTag, answer, "application/sdp")
-        if (call.answered) scope.launch(Dispatchers.IO) { startMedia(call, plan) }
+        reply(message, 200, "OK", call.localTag, answer, "application/sdp", sessionExpires = message.header("Session-Expires"))
+        if (call.answered) scope.launch(Dispatchers.IO) {
+                startMedia(call, plan)
+                startVideo(call, Sdp.parseVideo(message.body))
+            }
     }
 
     private fun onUpdate(message: SipMessage) {
@@ -1511,7 +2269,10 @@ class SipAccount(
         if (call.remoteTag.isNullOrEmpty()) {
             call.remoteTag = message.fromTag()
         }
-        message.header("Contact")?.let { call.remoteTarget = contactUri(it) }
+        message.header("Contact")?.let {
+            call.remoteTarget = contactUri(it)
+            if (hasVideoContactCapability(it)) call.remoteContactHasVideo = true
+        }
         if (message.body.isBlank()) {
             reply(message, 200, "OK", call.localTag)
             return
@@ -1527,20 +2288,46 @@ class SipAccount(
         val address = media.preferredLocalAddress() ?: advertisedAddress(media)
         val preferred = CodecSupport.offer(settings().codecs())
         val align = if (call.answered) media.amrOctetAligned else Sdp.negotiateAmrAlignment(message.body, preferred)
+        val remoteVideo = Sdp.parseVideo(message.body)
+        if (call.answered && remoteVideo?.usable == true && !call.wantVideo && !call.videoActive) {
+            call.wantVideo = true
+            call.cameraOn = false
+            call.videoRefused = false
+            call.videoOfferedByPeer = true
+            call.videoUpgradePendingByPeer = true
+        }
         val plan = planMedia(offer, preferred, align, signallingHost())
-        val answer = plan?.let { Sdp.createAnswer(message.body, address, media.port, it, System.currentTimeMillis()) }
+        val answer = plan?.let {
+            Sdp.createAnswer(
+                message.body, address, media.port, it, System.currentTimeMillis(),
+                videoAnswer(call, remoteVideo),
+            )
+        }
         if (plan == null || answer == null) {
             Log.w("JioCall", "UPDATE for ${call.remoteNumber}: no common codec (offered=${offer.codecs})")
             reply(message, 488, "Not Acceptable Here", call.localTag)
             return
         }
-        reply(message, 200, "OK", call.localTag, answer, "application/sdp")
+        val wasAnsweredAtUpdate = call.answered
+        if (!wasAnsweredAtUpdate && remoteVideo != null && !remoteVideo.usable && call.outgoing && call.offerVideoInInvite && call.wantVideo) {
+            call.earlyVideoDroppedBeforeConfirm = true
+            call.videoPendingRemote = null
+            if (call.videoActive) stopVideo(call)
+            notify(call)
+        }
+        reply(message, 200, "OK", call.localTag, answer, "application/sdp", sessionExpires = message.header("Session-Expires"))
         if (call.answered || (call.outgoing && !plan.remote.inactive)) {
             if (!call.answered && call.outgoing) {
                 call.hasEarlyMedia = true
                 ToneGenerator.stopRingback()
             }
-            scope.launch(Dispatchers.IO) { startMedia(call, plan) }
+            scope.launch(Dispatchers.IO) {
+                startMedia(call, plan)
+                val parsedVid = Sdp.parseVideo(message.body)
+                if (parsedVid?.usable == true || wasAnsweredAtUpdate) {
+                    startVideo(call, parsedVid)
+                }
+            }
         }
     }
 
@@ -1551,12 +2338,25 @@ class SipAccount(
         val sdpOffer = call.latestRemoteSdp ?: invite.body
         val offered = CodecSupport.offer(settings().codecs())
         if (sdpOffer.isBlank()) {
-            val body = Sdp.offer(address, media.port, offered, System.currentTimeMillis())
+            val (dialogPort, videoDirection) = dialogVideoLine(call)
+            val videoPort = if (dialogPort == 0 && call.wantVideo) {
+                videoFor(call).also { it.prepareFor("0.0.0.0") }.port
+            } else {
+                dialogPort
+            }
+            val body = Sdp.offer(
+                address, media.port, offered, System.currentTimeMillis(),
+                videoPort = videoPort,
+                videoDirection = videoDirection,
+            )
             reply(invite, 200, "OK", call.localTag, body, "application/sdp")
             return
         }
         val plan = planMedia(Sdp.parse(sdpOffer) ?: return, offered, media.amrOctetAligned, signallingHost()) ?: return
-        val body = Sdp.createAnswer(sdpOffer, address, media.port, plan, System.currentTimeMillis()) ?: return
+        val body = Sdp.createAnswer(
+            sdpOffer, address, media.port, plan, System.currentTimeMillis(),
+            videoAnswer(call, Sdp.parseVideo(sdpOffer)),
+        ) ?: return
         reply(invite, 200, "OK", call.localTag, body, "application/sdp")
     }
 
@@ -1577,6 +2377,7 @@ class SipAccount(
             }
             if (call.state == CallState.ENDED || call.state == CallState.FAILED) return@launch
             startMedia(call, plan)
+            startVideo(call, Sdp.parseVideo(sdpBody.orEmpty()))
         }
     }
 
@@ -1638,7 +2439,22 @@ class SipAccount(
         val connection = transport ?: return false
         if (connection.isClosed()) return false
         val address = advertisedAddress(media)
-        val body = Sdp.offer(address, media.port, CodecSupport.offer(settings().codecs()), System.currentTimeMillis())
+        // Video needs its RTP port named in the SDP before the INVITE leaves.
+        val videoPort = if (call.wantVideo && call.offerVideoInInvite) {
+            val video = videoFor(call)
+            video.prepareFor("0.0.0.0")
+            video.port
+        } else {
+            0
+        }
+        val body = Sdp.offer(
+            address,
+            media.port,
+            CodecSupport.offer(settings().codecs()),
+            System.currentTimeMillis(),
+            videoPort = videoPort,
+            videoDirection = if (call.cameraOn) "sendrecv" else "recvonly",
+        )
         val request = buildInvite(call, body)
         if (debugLogEnabled) Log.i("JioCall", "sending INVITE:\n$request")
         call.lastInvite = request
@@ -1723,6 +2539,7 @@ class SipAccount(
         body: String = "",
         contentType: String = "application/sdp",
         branchOverride: String? = null,
+        sessionExpiresSec: Int? = null,
     ): String {
         val connection = transport ?: return ""
         val local = connectionEndpoint(connection)
@@ -1738,6 +2555,11 @@ class SipAccount(
         builder.append("CSeq: ${call.dialogCseq} $method\r\n")
         builder.append("Contact: ${contactHeader()}\r\n")
         builder.append("User-Agent: RusTone/1.0.0\r\n")
+        if (sessionExpiresSec != null && sessionExpiresSec > 0) {
+            builder.append("Supported: timer\r\n")
+            builder.append("Session-Expires: $sessionExpiresSec\r\n")
+            builder.append("Min-SE: 90\r\n")
+        }
         if (body.isNotEmpty()) {
             builder.append("Content-Type: $contentType\r\n")
             builder.append("Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n\r\n")
@@ -1931,7 +2753,9 @@ class SipAccount(
     private fun sendBye(call: SipCall) {
         val target = call.remoteTarget.ifEmpty { call.remoteUri }
         call.dialogCseq += 1
-        transport?.send(buildDialogRequest("BYE", target, call))
+        val request = buildDialogRequest("BYE", target, call)
+        if (debugLogEnabled) Log.i("JioCall", "sending BYE:\n$request")
+        transport?.send(request)
     }
 
     private fun sendCancel(call: SipCall) {
@@ -1961,9 +2785,10 @@ class SipAccount(
         body: String = "",
         contentType: String? = null,
         extraContact: String? = null,
+        sessionExpires: String? = null,
     ) {
         val contact = if (code < 400) (extraContact ?: contactHeader()) else extraContact
-        val text = buildSipResponse(request, code, reason, toTag, body, contentType, contact)
+        val text = buildSipResponse(request, code, reason, toTag, body, contentType, contact, sessionExpires)
         if (debugLogEnabled) Log.i("JioCall", "sending response $code $reason:\n$text")
         transport?.send(text)
     }
@@ -2105,6 +2930,8 @@ class SipAccount(
         if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
         Log.i("JioCall", "call ${call.remoteNumber} ended ($terminalState): $reason")
         synchronized(call) { call.pendingInvite = null }
+        call.sessionTimerJob?.cancel()
+        call.sessionTimerJob = null
         call.state = terminalState
         call.endedAt = System.currentTimeMillis()
         val oldMedia = call.media
@@ -2126,6 +2953,7 @@ class SipAccount(
             pendingReconnectAfterCall = false
             scope.launch { ensureHealthyRegistration(forceProbe = true) }
         }
+        restoreNativeAfterVideo()
     }
 
     private fun endWithError(call: SipCall, reason: String) {
@@ -2180,6 +3008,7 @@ class SipAccount(
             body: String = "",
             contentType: String? = null,
             contact: String? = null,
+            sessionExpires: String? = null,
         ): String {
             val builder = StringBuilder()
             builder.append("SIP/2.0 $code $reason\r\n")
@@ -2200,6 +3029,12 @@ class SipAccount(
                 builder.append("Supported: replaces, 100rel, timer, norefersub\r\n")
             }
             builder.append("User-Agent: RusTone/1.0.0\r\n")
+            // RFC 4028 §7.1: a 2xx to an INVITE/UPDATE that carries Session-Expires
+            // has to answer with it, or the network treats the refresh as failed.
+            if (sessionExpires != null) {
+                builder.append("Supported: timer\r\n")
+                builder.append("Session-Expires: $sessionExpires\r\n")
+            }
             if (contentType != null) builder.append("Content-Type: $contentType\r\n")
             builder.append("Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n\r\n")
             builder.append(body)
@@ -2218,3 +3053,8 @@ internal fun randomTag(length: Int): String {
 /** Shared RNG so we never create a new Random() per character (which risks
  *  duplicate seeds on fast successive calls). */
 private val sharedRng = java.util.Random()
+
+private fun hasVideoContactCapability(contactHeader: String): Boolean {
+    val params = contactHeader.substringAfter('>', contactHeader)
+    return Regex("(?i)(?:^|[;\\s,])video(?:$|[;\\s,=])").containsMatchIn(params)
+}

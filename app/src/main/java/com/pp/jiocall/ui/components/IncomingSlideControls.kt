@@ -100,7 +100,7 @@ fun IncomingSlideControlBar(
         SlideActionHandle(
             iconRes = R.drawable.ic_call_end,
             label = "Slide to decline",
-            slideHint = "Slide to decline",
+            slideHint = "Swipe up to decline",
             baseColor = Color(0xFFE53935),
             glowColor = Color(0xFFF28B82),
             idleRingProgressProvider = { idleRingState.value },
@@ -110,7 +110,7 @@ fun IncomingSlideControlBar(
         SlideActionHandle(
             iconRes = R.drawable.ic_call,
             label = "Slide to answer",
-            slideHint = "Slide to answer",
+            slideHint = "Swipe up to answer",
             baseColor = Color(0xFF2EB857),
             glowColor = Color(0xFF81C995),
             idleRingProgressProvider = { idleRingState.value },
@@ -189,8 +189,10 @@ private fun SlideActionHandle(
             .semantics(mergeDescendants = true) {
                 contentDescription = label
                 onClick(label = label) {
-                    currentOnTrigger()
-                    true
+                    // Incoming actions are swipe-first: a plain tap on the handle is
+                    // intentionally ignored so the label matches the behavior. Only a
+                    // deliberate drag past the trigger threshold executes answer/decline.
+                    return@onClick false
                 }
             },
         horizontalAlignment = Alignment.CenterHorizontally,

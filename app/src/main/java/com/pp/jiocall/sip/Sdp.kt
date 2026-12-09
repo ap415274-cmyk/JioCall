@@ -39,6 +39,26 @@ enum class Codec(val mime: String, val pt: Int, val clockRate: Int) {
 object Sdp {
     const val DTMF_PT = 101
 
+    /** The `m=video` section of an offer or answer. */
+    data class VideoRemote(
+        val address: String,
+        val port: Int,
+        val payloads: List<Int>,
+        val h264Pt: Int?,
+        val sendOnly: Boolean,
+        val recvOnly: Boolean,
+        val inactive: Boolean,
+    ) {
+        val usable: Boolean get() = port > 0 && !inactive && (h264Pt != null || payloads.isNotEmpty())
+    }
+
+    /** The video half of an answer we build. */
+    data class VideoAnswer(
+        val port: Int,
+        val payloadType: Int = H264.PT,
+        val direction: String = "sendrecv",
+    )
+
     data class Remote(
         val address: String,
         val port: Int,
@@ -63,7 +83,15 @@ object Sdp {
      */
     private fun family(address: String): String = if (address.contains(':')) "IP6" else "IP4"
 
-    fun offer(address: String, port: Int, codecs: List<Codec>, sessionId: Long): String {
+    fun offer(
+        address: String,
+        port: Int,
+        codecs: List<Codec>,
+        sessionId: Long,
+        videoPort: Int = 0,
+        videoPt: Int = H264.PT,
+        videoDirection: String = "sendrecv",
+    ): String {
         val types = codecs.joinToString(" ") { it.pt.toString() } + " 120 121"
         val family = family(address)
         val builder = StringBuilder()
@@ -89,7 +117,114 @@ object Sdp {
         builder.append("a=fmtp:120 0-16\r\n")
         builder.append("a=rtpmap:121 telephone-event/8000\r\n")
         builder.append("a=fmtp:121 0-16\r\n")
+        // Video is offered in the same session, as its own m-line (RFC 3264 §5.1).
+        if (videoPort > 0) builder.append(videoSection(address, videoPort, videoPt, videoDirection))
         return builder.toString()
+    }
+
+    /**
+     * One `m=video` section carrying H.264 in packetization mode 1 at baseline
+     * 3.0 (42e01e) — exactly what RusTone's pjsua offer carries and what Jio's
+     * gateway answers.  A port of 0 disables video, as the operator itself does
+     * when it rejects video in an early answer.
+     */
+    fun videoSection(address: String, port: Int, payloadType: Int, direction: String): String {
+        val family = family(address)
+        val builder = StringBuilder()
+        builder.append("m=video $port RTP/AVP $payloadType\r\n")
+        builder.append("c=IN $family $address\r\n")
+        builder.append("b=TIAS:256000\r\n")
+        if (port > 0) builder.append("a=rtcp:${port + 1} IN $family $address\r\n")
+        builder.append("a=$direction\r\n")
+        builder.append("a=rtpmap:$payloadType H264/90000\r\n")
+        // Exactly what RusTone (pjsua + OpenH264) sends and Jio answers: baseline
+        // 3.0 in packetization mode 1, no rtcp-fb and no level-asymmetry, which
+        // the IBCF turns into 488 Not Acceptable Here.
+        builder.append("a=fmtp:$payloadType profile-level-id=42e01e; packetization-mode=1\r\n")
+        return builder.toString()
+    }
+
+    /**
+     * The video section of an SDP, or null when there is none.  The first
+     * `m=video` wins: an operator that rejected video answers with
+     * `m=video 0`, and later turns the same line on in an UPDATE or re-INVITE.
+     */
+    fun parseVideo(body: String): VideoRemote? {
+        var sessionAddress = ""
+        var address = ""
+        var port = -1
+        var seenVideo = false
+        var inVideo = false
+        val payloads = mutableListOf<Int>()
+        var h264Pt: Int? = null
+        var sendOnly = false
+        var recvOnly = false
+        var inactive = false
+
+        for (raw in body.split("\r\n", "\n")) {
+            val line = raw.trim()
+            when {
+                line.startsWith("c=") -> {
+                    val parts = line.removePrefix("c=").split(' ')
+                    if (parts.size >= 3) {
+                        val conn = parts[2].substringBefore('/')
+                        if (inVideo) address = conn else if (!seenVideo && sessionAddress.isEmpty()) sessionAddress = conn
+                    }
+                }
+
+                line.startsWith("m=") -> {
+                    val parts = line.removePrefix("m=").split(' ')
+                    if (parts.firstOrNull() == "video" && !seenVideo) {
+                        seenVideo = true
+                        inVideo = true
+                        port = parts.getOrNull(1)?.toIntOrNull() ?: -1
+                        payloads.clear()
+                        payloads += parts.drop(3).mapNotNull { it.toIntOrNull() }
+                    } else {
+                        inVideo = false
+                    }
+                }
+
+                line.startsWith("a=rtpmap:") -> {
+                    if (!inVideo) continue
+                    val rest = line.removePrefix("a=rtpmap:")
+                    val pt = rest.substringBefore(' ').toIntOrNull() ?: continue
+                    val name = rest.substringAfter(' ', "").substringBefore('/')
+                    if (name.equals("H264", ignoreCase = true) || name.equals("H.264", ignoreCase = true)) {
+                        if (h264Pt == null) h264Pt = pt
+                    }
+                }
+
+                line == "a=sendonly" -> if (inVideo) {
+                    sendOnly = true
+                    recvOnly = false
+                    inactive = false
+                }
+
+                line == "a=recvonly" -> if (inVideo) {
+                    recvOnly = true
+                    sendOnly = false
+                    inactive = false
+                }
+
+                line == "a=inactive" -> if (inVideo) {
+                    inactive = true
+                    sendOnly = false
+                    recvOnly = false
+                }
+
+                line == "a=sendrecv" -> if (inVideo) {
+                    sendOnly = false
+                    recvOnly = false
+                    inactive = false
+                }
+            }
+        }
+        if (!seenVideo || port < 0) return null
+        if (address.isEmpty()) address = sessionAddress
+        if (address.isEmpty()) return null
+        if (port == 0) inactive = true
+        return VideoRemote(address, port, payloads.toList(), h264Pt, sendOnly, recvOnly, inactive)
     }
 
     /**
@@ -111,6 +246,7 @@ object Sdp {
         port: Int,
         plan: MediaPlan,
         sessionId: Long,
+        video: VideoAnswer? = null,
     ): String? {
         val parsed = parse(remoteOffer) ?: return null
         val offeredPts = parsed.payloads.toSet()
@@ -168,6 +304,9 @@ object Sdp {
             val rate = plan.dtmfRate
             builder.append("a=rtpmap:$dtmfPt telephone-event/$rate\r\n")
             builder.append("a=fmtp:$dtmfPt 0-15\r\n")
+        }
+        if (video != null) {
+            builder.append(videoSection(address, video.port, video.payloadType, video.direction))
         }
         return builder.toString()
     }

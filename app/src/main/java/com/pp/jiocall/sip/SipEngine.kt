@@ -22,7 +22,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -47,6 +49,18 @@ data class CallSnapshot(
     val error: String?,
     val quality: CallQuality? = null,
     val answering: Boolean = false,
+    /** The call has a video stream (an `m=video` line in use). */
+    val video: Boolean = false,
+    val videoActive: Boolean = false,
+    val videoSending: Boolean = false,
+    val videoReceiving: Boolean = false,
+    /** The peer's offer carried a usable video line: "Answer with video". */
+    val videoOffered: Boolean = false,
+    /** The peer added video mid-call to an audio call; prompt to turn camera on or stay audio-only. */
+    val videoUpgradeRequested: Boolean = false,
+    val cameraOn: Boolean = false,
+    val videoMedia: VideoMedia? = null,
+    val videoTarget: VideoSurfaceTarget? = null,
 ) {
     val answered: Boolean get() = state == CallState.ACTIVE || state == CallState.HELD
 
@@ -159,10 +173,23 @@ class SipEngine(private val context: Context, private val store: Store) {
 
     private val activeLock = lock
     @Volatile private var dialingInProgress = false
+    @Volatile private var pendingFallbackJob: Job? = null
+
+    /** Messages the engine wants the UI to show (the snackbar). */
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val notices: SharedFlow<String> = _notices
+
+    /** Calls whose video offer was refused and that already went out again as voice. */
+    private val voiceFallbacks = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** SIP statuses that mean the destination cannot take the media we offered. */
+    private val videoRefusalCodes = setOf(415, 488, 580, 606)
 
     /** Dials from the given account, or the first usable one. */
-    fun dial(accountId: Long, number: String): String? {
+    fun dial(accountId: Long, number: String, video: Boolean = false): String? {
         val (agent, selectedSpeaker, contacts) = synchronized(activeLock) {
+            pendingFallbackJob?.cancel()
+            pendingFallbackJob = null
             if (dialingInProgress) return "Dial already in progress"
             val account = accounts.firstOrNull { it.id == accountId && it.enabled }
                 ?: accounts.firstOrNull { it.enabled && it.isUsable() }
@@ -196,8 +223,9 @@ class SipEngine(private val context: Context, private val store: Store) {
             val preDialName = com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts) ?: number
             CallService.showOngoing(context, preDialName.ifEmpty { "Call" }, "Dialing…", 0L, false, selectedSpeaker)
 
-            val call = agent.dial(number) ?: run {
-                CallService.update(context, context.getString(com.pp.jiocall.R.string.app_name), "Ready")
+            val call = agent.dial(number, video) ?: run {
+                val appLabel = runCatching { context.getString(com.pp.jiocall.R.string.app_name) }.getOrNull() ?: "JioCall"
+                CallService.update(context, appLabel, "Ready")
                 return "Could not start the call"
             }
             if (call.remoteName.isBlank()) {
@@ -206,7 +234,14 @@ class SipEngine(private val context: Context, private val store: Store) {
                 if (resolved != null) call.remoteName = resolved
             }
             if (call.state == CallState.ENDED || call.state == CallState.FAILED) {
-                CallService.update(context, context.getString(com.pp.jiocall.R.string.app_name), "Ready")
+                if (shouldRedialAsVoice(call)) {
+                    synchronized(activeLock) {
+                        redialAsVoice(call)
+                    }
+                    return null
+                }
+                val appLabel = runCatching { context.getString(com.pp.jiocall.R.string.app_name) }.getOrNull() ?: "JioCall"
+                CallService.update(context, appLabel, "Ready")
                 return call.error ?: "Call failed"
             }
             synchronized(activeLock) {
@@ -228,14 +263,26 @@ class SipEngine(private val context: Context, private val store: Store) {
         }
     }
 
-    fun answer() {
+    fun answer(video: Boolean? = null) {
         synchronized(lock) {
             stopRingtone(resetMode = false)
             val call = active ?: return
             if (call.outgoing || call.answered || call.answering || call.state != CallState.RINGING) return
+            // Resolve the line before flipping `answering`: if the agent vanished
+            // (account removed mid-ring) publishing would strand the UI in
+            // "Connecting…" forever, because answer() rejects `answering` calls.
+            val agent = agentFor(call) ?: return
+            val answerVideo = video ?: call.videoOfferedByPeer
+            call.wantVideo = answerVideo
+            call.cameraOn = answerVideo
+            if (answerVideo) {
+                call.videoLinePresent = true
+            } else {
+                call.videoOfferedByPeer = false
+                call.videoLinePresent = false
+            }
             call.answering = true
             publish(call)
-            val agent = agentFor(call) ?: return
             val callerName = call.remoteName.ifEmpty { call.remoteNumber.ifEmpty { "Call" } }
             CallService.showOngoing(context, callerName, "Connecting…", call.startedAt, call.muted, speakerOn)
             agent.setSpeaker(speakerOn)
@@ -264,6 +311,11 @@ class SipEngine(private val context: Context, private val store: Store) {
                 secondaryCall.value = null
             }
 
+            if (waiting.videoOfferedByPeer) {
+                waiting.wantVideo = true
+                waiting.cameraOn = true
+                waiting.videoLinePresent = true
+            }
             waiting.answering = true
             active = waiting
             publish(waiting)
@@ -311,6 +363,8 @@ class SipEngine(private val context: Context, private val store: Store) {
         stopRingtone(resetMode = true)
         terminalClearJob?.cancel()
         terminalClearJob = null
+        pendingFallbackJob?.cancel()
+        pendingFallbackJob = null
         val call = active
         if (call == null) {
             // Nothing active; never leave a finished call or stuck incoming notification on screen.
@@ -318,6 +372,9 @@ class SipEngine(private val context: Context, private val store: Store) {
             releaseProximityLock()
             CallService.cancelCallNotification(context)
             return
+        }
+        if (!call.answered) {
+            call.declinedByUser = true
         }
         val isRingingIncoming = !call.outgoing && !call.answered
         val agent = agentFor(call)
@@ -354,13 +411,21 @@ class SipEngine(private val context: Context, private val store: Store) {
         stopRingtone(resetMode = true)
         terminalClearJob?.cancel()
         terminalClearJob = null
+        pendingFallbackJob?.cancel()
+        pendingFallbackJob = null
         qualityJob?.cancel()
         qualityJob = null
         quality.value = null
-        secondary?.let { waiting -> agentFor(waiting)?.hangup(waiting) }
+        secondary?.let { waiting ->
+            if (!waiting.answered) waiting.declinedByUser = true
+            agentFor(waiting)?.hangup(waiting)
+        }
         secondary = null
         secondaryCall.value = null
-        active?.let { call -> agentFor(call)?.hangup(call) }
+        active?.let { call ->
+            if (!call.answered) call.declinedByUser = true
+            agentFor(call)?.hangup(call)
+        }
         active = null
         this.call.value = null
         releaseProximityLock()
@@ -450,12 +515,14 @@ class SipEngine(private val context: Context, private val store: Store) {
         }
     }
 
-    fun stopAll() = synchronized(lock) {
+    fun stopAll(unregister: Boolean = true) = synchronized(lock) {
         qualityJob?.cancel()
         qualityJob = null
         terminalClearJob?.cancel()
         terminalClearJob = null
-        agents.values.forEach { it.stop() }
+        pendingFallbackJob?.cancel()
+        pendingFallbackJob = null
+        agents.values.forEach { it.stop(unregister = unregister) }
         agents.clear()
         stopRingtone()
         ToneGenerator.stopRingback()
@@ -527,6 +594,8 @@ class SipEngine(private val context: Context, private val store: Store) {
         speakerOn = settings.speakerphone
         speaker.value = speakerOn
         agent.setSpeaker(speakerOn)
+        pendingFallbackJob?.cancel()
+        pendingFallbackJob = null
         active = call
         publish(call)
         updateProximityLock()
@@ -543,8 +612,18 @@ class SipEngine(private val context: Context, private val store: Store) {
 
         if (finished) {
             ToneGenerator.stopRingback()
+            // Video the destination cannot take must not lose the call: it goes
+            // out again as a voice call (see redialAsVoice).
+            if (isActive && shouldRedialAsVoice(call)) {
+                redialAsVoice(call)
+                return
+            }
             val finishedMedia = call.media
             call.media = null
+            // The camera and codecs must stop before the notification goes away.
+            call.videoMedia?.stop()
+            call.videoMedia = null
+            call.videoActive = false
 
             if (isSecondary) {
                 secondary = null
@@ -592,15 +671,7 @@ class SipEngine(private val context: Context, private val store: Store) {
                     } else {
                         this.call.value = toSnapshot(call)
                         val lingerMs = if (call.state == CallState.FAILED) 2_600L else 1_200L
-                        terminalClearJob?.cancel()
-                        terminalClearJob = scope.launch {
-                            delay(lingerMs)
-                            synchronized(lock) {
-                                if (active == null && this@SipEngine.call.value?.callId == call.callId) {
-                                    this@SipEngine.call.value = null
-                                }
-                            }
-                        }
+                        scheduleTerminalClear(call, lingerMs)
                     }
                 } else {
                     locallyDeclinedCallIds.remove(call.callId)
@@ -653,6 +724,136 @@ class SipEngine(private val context: Context, private val store: Store) {
         }
     }
 
+    /**
+     * Turns the camera on or off mid-call by delegating to the active SIP
+     * engine (in-dialog re-INVITE/video stream toggle on pjsua2, or camera
+     * stream toggle on the built-in RTP engine).
+     */
+    fun toggleCamera(): Boolean {
+        val toggled = synchronized(lock) {
+            val current = active ?: return false
+            if (!current.answered) return false
+            val agent = agentFor(current) ?: return false
+            current.videoUpgradePendingByPeer = false
+            agent.setCamera(current, !current.cameraOn)
+            publish(current)
+            true
+        }
+        return toggled
+    }
+
+    /** Dismisses the peer video-upgrade banner while keeping video receiving with local camera off. */
+    fun dismissVideoUpgradePrompt() {
+        synchronized(lock) {
+            val current = active ?: return
+            if (!current.videoUpgradePendingByPeer) return
+            current.videoUpgradePendingByPeer = false
+            publish(current)
+        }
+    }
+
+    /** Switches a video call back to audio-only (used when declining a peer video-upgrade request). */
+    fun switchToAudioOnly(): Boolean {
+        val switched = synchronized(lock) {
+            val current = active ?: return false
+            if (!current.answered) return false
+            val agent = agentFor(current) ?: return false
+            agent.disableVideo(current)
+            publish(current)
+            true
+        }
+        if (switched) updateProximityLock()
+        return switched
+    }
+
+    private fun scheduleTerminalClear(call: SipCall, lingerMs: Long) {
+        terminalClearJob?.cancel()
+        terminalClearJob = scope.launch {
+            delay(lingerMs)
+            synchronized(lock) {
+                if (active == null && this@SipEngine.call.value?.callId == call.callId) {
+                    this@SipEngine.call.value = null
+                }
+            }
+        }
+    }
+
+    private fun shouldRedialAsVoice(call: SipCall): Boolean =
+        call.outgoing &&
+            call.wantVideo &&
+            !call.answered &&
+            !call.declinedByUser &&
+            secondary == null &&
+            call.startedAt == 0L &&
+            call.failureCode in videoRefusalCodes &&
+            call.dialedNumber.isNotBlank() &&
+            !voiceFallbacks.contains(call.callId)
+
+    /**
+     * The network answered a video INVITE with 488 Not Acceptable Here: the
+     * destination has no video at all (a mobile line, a plain PBX), and Jio's
+     * IBCF refuses the whole call instead of ignoring the video line — the flow
+     * RusTone's operator trace records as "video rejected". The one call that
+     * can work is a voice call, so the same number goes out again without video
+     * and the snackbar says why.
+     */
+    private fun redialAsVoice(call: SipCall) {
+        if (voiceFallbacks.size > 32) voiceFallbacks.clear()
+        voiceFallbacks += call.callId
+        val accountId = call.accountId
+        val number = call.dialedNumber
+        Log.i("JioCall", "video call to ${call.remoteNumber} refused (${call.failureCode}); redialling as a voice call")
+        qualityJob?.cancel()
+        qualityJob = null
+        quality.value = null
+        terminalClearJob?.cancel()
+        terminalClearJob = null
+        call.media?.stop()
+        call.media = null
+        call.videoMedia?.stop()
+        call.videoMedia = null
+        call.videoActive = false
+        active = null
+        releaseProximityLock()
+        _notices.tryEmit("Video isn't available for this number, calling by voice")
+        pendingFallbackJob?.cancel()
+        pendingFallbackJob = scope.launch(Dispatchers.IO) {
+            val selfJob = coroutineContext[Job]
+            try {
+                delay(200L)
+                if (!isActive) return@launch
+                val canDial = synchronized(lock) {
+                    if (pendingFallbackJob !== selfJob || active != null || secondary != null || dialingInProgress) {
+                        false
+                    } else {
+                        pendingFallbackJob = null
+                        true
+                    }
+                }
+                if (!canDial) return@launch
+                val error = dial(accountId, number, video = false)
+                if (error != null) {
+                    _notices.tryEmit(error)
+                    synchronized(lock) {
+                        if (active == null) {
+                            call.state = CallState.FAILED
+                            call.error = error
+                            call.endedAt = System.currentTimeMillis()
+                            this@SipEngine.call.value = toSnapshot(call)
+                            scheduleTerminalClear(call, 2_600L)
+                        }
+                    }
+                }
+            } finally {
+                synchronized(lock) {
+                    if (pendingFallbackJob === selfJob) {
+                        pendingFallbackJob = null
+                    }
+                }
+            }
+        }
+    }
+
     private fun toSnapshot(call: SipCall) = CallSnapshot(
         callId = call.callId,
         accountId = call.accountId,
@@ -669,6 +870,15 @@ class SipEngine(private val context: Context, private val store: Store) {
         error = call.error,
         quality = if (call.answered) (call.qualityProvider?.invoke() ?: call.media?.getQuality()) else null,
         answering = call.answering,
+        video = call.videoActive || call.videoLinePresent,
+        videoActive = call.videoActive,
+        videoSending = call.videoSending,
+        videoReceiving = call.videoReceiving,
+        videoOffered = call.videoOfferedByPeer,
+        videoUpgradeRequested = call.videoUpgradePendingByPeer,
+        cameraOn = call.cameraOn,
+        videoMedia = call.videoMedia,
+        videoTarget = call.videoTarget ?: call.videoMedia,
     )
 
     private fun publish(call: SipCall) {
@@ -681,6 +891,7 @@ class SipEngine(private val context: Context, private val store: Store) {
         val current = active
         val needLock = current != null &&
             (current.answered || current.outgoing) &&
+            !current.videoActive &&
             !speakerOn &&
             !hasExternalHeadset()
         if (needLock) {
