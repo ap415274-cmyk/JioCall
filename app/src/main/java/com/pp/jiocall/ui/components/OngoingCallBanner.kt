@@ -73,11 +73,12 @@ fun OngoingCallBanner(
     speakerOn: Boolean = false,
     onClick: () -> Unit,
     onHangup: () -> Unit,
+    modifier: Modifier = Modifier,
     onToggleMute: (() -> Unit)? = null,
     onToggleSpeaker: (() -> Unit)? = null,
     onAnswer: (() -> Unit)? = null,
+    onAnswerVideo: (() -> Unit)? = null,
     qualityFlow: StateFlow<CallQuality?>? = null,
-    modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
     var elapsed by remember(call.callId, call.startedAt) {
@@ -192,6 +193,19 @@ fun OngoingCallBanner(
 
             // Quick Working Actions: Mute / Speaker / Hang up (or Answer + Decline when ringing)
             if (!call.outgoing && call.state == CallState.RINGING && onAnswer != null) {
+                if (call.videoOffered && onAnswerVideo != null) {
+                    BannerActionCircle(
+                        iconRes = R.drawable.ic_videocam,
+                        contentDescription = "Answer with video",
+                        backgroundColor = GoogleCallAnswer,
+                        iconTint = Color.White,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onAnswerVideo()
+                        },
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
                 BannerActionCircle(
                     iconRes = R.drawable.ic_call,
                     contentDescription = "Answer Call",

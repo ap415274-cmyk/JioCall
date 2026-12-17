@@ -21,6 +21,7 @@ import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.ContactItem
 import com.pp.jiocall.data.DeviceContacts
 import com.pp.jiocall.data.JioMode
+import com.pp.jiocall.data.Provisioning
 import com.pp.jiocall.data.Store
 import com.pp.jiocall.jio.JioClient
 import com.pp.jiocall.jio.JioException
@@ -40,6 +41,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 
 class App : Application() {
@@ -67,13 +70,16 @@ class App : Application() {
     private var networkRecoveryJob: Job? = null
     private var contactsImportJob: Job? = null
     @Volatile private var networkWatcherRegistered = false
+    @Volatile private var lastUsableIpSignature = ""
     @Volatile private var contactsObserverRegistered = false
     @Volatile private var contactsSyncedInSession = false
     private var lastStatusText: String? = null
     private var engineStarted = false
     @Volatile private var pausedForTest = false
     private val cooldownUntil = ConcurrentHashMap<Long, Long>()
+    private val refused4xxUntil = ConcurrentHashMap<Long, Long>()
     private val lastRenewSuccessAt = ConcurrentHashMap<Long, Long>()
+    private val lastPermanentRenewAt = ConcurrentHashMap<Long, Long>()
     private val renewMutex = Mutex()
 
     val deviceName: String by lazy { JioClient.defaultDeviceName() }
@@ -88,10 +94,16 @@ class App : Application() {
                 clearNetworkBackoff = true,
                 targetAccountId = accountId,
                 force = force,
+                fromRegFailure = true,
             )
         }
         engine.contactsProvider = { contactsFlow.value }
-        engine.onCallLogged = { refreshCalls() }
+        engine.onCallLogged = { entry ->
+            refreshCalls()
+            if (entry.missed && entry.unread) {
+                CallService.notifyMissed(this, entry)
+            }
+        }
         accountsFlow = MutableStateFlow(emptyList())
         settingsFlow = MutableStateFlow(AppSettings())
         callsFlow = MutableStateFlow(emptyList())
@@ -119,6 +131,8 @@ class App : Application() {
                 callsFlow.value = store.loadCalls()
                 contactsFlow.value = store.loadContacts()
                 storeLoaded = true
+                // Re-post the missed call alert if unread missed calls exist, or remove a stale one.
+                CallService.refreshMissedNotification(this)
             }.onFailure { err ->
                 Log.w("JioCallApp", "Deferred store load until user unlock: ${err.message}")
             }
@@ -213,8 +227,33 @@ class App : Application() {
 
     fun clearCalls() {
         callsFlow.value = emptyList()
+        CallService.clearMissedNotification(this)
         scope.launch {
             store.clearCalls()
+        }
+    }
+
+    fun deleteCall(id: String) {
+        callsFlow.value = callsFlow.value.filterNot { it.id == id }
+        scope.launch {
+            callsFlow.value = store.deleteCall(id)
+            CallService.refreshMissedNotification(this@App)
+        }
+    }
+
+    /** Clears the missed-call badge and notification after Recents is opened or the user acts on it. */
+    fun markMissedCallsSeen(sync: Boolean = false, onFinished: (() -> Unit)? = null) {
+        if (callsFlow.value.any { it.unread }) {
+            callsFlow.value = callsFlow.value.map { if (it.unread) it.copy(unread = false) else it }
+        }
+        CallService.clearMissedNotification(this)
+        scope.launch {
+            try {
+                store.markMissedSeen(sync = sync)
+                CallService.refreshMissedNotification(this@App)
+            } finally {
+                onFinished?.invoke()
+            }
         }
     }
 
@@ -316,6 +355,7 @@ class App : Application() {
             val okDefault = runCatching { cm.registerDefaultNetworkCallback(newCallback()) }.isSuccess
             val okWifi = runCatching { cm.registerNetworkCallback(wifiRequest, newCallback()) }.isSuccess
             if (okDefault || okWifi) {
+                lastUsableIpSignature = currentSipNetworkIpSignature(cm)
                 networkWatcherRegistered = true
             }
         }
@@ -394,8 +434,24 @@ class App : Application() {
         networkRecoveryJob = scope.launch {
             delay(450)
             if (pausedForTest || !engineStarted) return@launch
-            Log.i("JioCallApp", "Network state/link updated; verifying router credentials & SIP registration")
-            runRecoveryCheck(clearNetworkBackoff = true, forceProbe = false, onNetworkChange = true)
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val currentIpSig = currentSipNetworkIpSignature(cm)
+            val prevIpSig = lastUsableIpSignature
+            val ipChanged = shouldNotifyIpChange(prevIpSig, currentIpSig)
+            lastUsableIpSignature = currentIpSig
+            if (!ipChanged && engine.call.value != null) {
+                // Harmless LinkProperties / cellular callback with identical SIP IPs: leave live sockets untouched.
+                return@launch
+            }
+            Log.i(
+                "JioCallApp",
+                if (ipChanged) {
+                    "Network IP signature changed ($prevIpSig -> $currentIpSig); updating SIP stack"
+                } else {
+                    "Network state/link updated (IPs unchanged: $currentIpSig); verifying router credentials & SIP registration"
+                },
+            )
+            runRecoveryCheck(clearNetworkBackoff = true, forceProbe = false, onNetworkChange = ipChanged)
         }
     }
 
@@ -411,14 +467,32 @@ class App : Application() {
         }
     }
 
+    /** Manually renews router credentials for [account], using the same host discovery,
+     *  permanent->temporary fallback, and idle TLS socket reset as background recovery. */
+    suspend fun renewAccountNow(account: Account): Result<Account> = renewMutex.withLock {
+        val current = accountsFlow.value.firstOrNull { it.id == account.id } ?: account
+        val provisioning = current.provisioning
+            ?: return@withLock Result.failure(JioException("This account is not linked to a router"))
+        val status = engine.statuses.value[current.id]
+        val sip5xx = status?.code in setOf(502, 503, 504)
+        return@withLock runCatching {
+            val updated = performRenewal(current, provisioning, sip5xxFailed = sip5xx)
+            if (sip5xx) engine.recycleIdleTransports()
+            saveAccount(updated)
+            updated
+        }
+    }
+
     private suspend fun refreshStaleCredentials(
         clearNetworkBackoff: Boolean,
         targetAccountId: Long? = null,
         force: Boolean = false,
+        fromRegFailure: Boolean = false,
     ) {
         renewMutex.withLock {
             val settings = settingsFlow.value
-            if (!force && !settings.autoRefreshRouter) return
+            if (!force && !fromRegFailure && !settings.autoRefreshRouter) return
+            if (!force && !fromRegFailure && engine.call.value != null) return
             val accounts = accountsFlow.value
             val statuses = engine.statuses.value
             for (account in accounts) {
@@ -428,44 +502,51 @@ class App : Application() {
 
                 val now = System.currentTimeMillis() / 1000
                 val status = statuses[account.id]
-                val failed = status?.state == RegState.FAILED
-                val authRejected = failed && (
-                    status?.code in setOf(401, 403, 407) ||
-                        status?.reason?.contains("Authentication rejected", ignoreCase = true) == true ||
-                        status?.reason?.contains("403", ignoreCase = true) == true
-                    )
+                // Treat an explicit failure callback for targetAccountId as failed even before
+                // PjsipBackend's async callbackQueue finishes updating engine.statuses.
+                val failed = (fromRegFailure && targetAccountId == account.id) || status?.state == RegState.FAILED
                 val expiredOrExpiring = provisioning.expiresAt?.let { it - now <= 120L } ?: false
+                // A 502 Bad Gateway (and any other registration failure) can mean
+                // the router rotated or dropped this device's credentials, so
+                // renew them for permanent accounts too, not only on 401/403/407.
                 val shouldRenew = when {
-                    force -> true
+                    force || (fromRegFailure && targetAccountId == account.id) -> true
                     provisioning.mode == JioMode.TEMPORARY ->
                         provisioning.autoRefresh && (failed || expiredOrExpiring)
-                    else -> settings.autoRefreshRouter && authRejected
+                    else -> settings.autoRefreshRouter && (failed || expiredOrExpiring)
                 }
                 if (!shouldRenew) continue
 
                 val lastSuccess = lastRenewSuccessAt[account.id] ?: 0L
                 if (now - lastSuccess < 15L) continue
 
+                val refusedUntil = refused4xxUntil[account.id] ?: 0L
+                if (!force && now < refusedUntil) continue
+
                 val nextAllowed = cooldownUntil[account.id] ?: 0L
-                if (clearNetworkBackoff && nextAllowed - now <= 20L) {
+                if (clearNetworkBackoff && (fromRegFailure || nextAllowed - now <= 20L)) {
                     cooldownUntil.remove(account.id)
                 } else if (!force && now < nextAllowed) {
                     continue
                 }
 
+                val sip5xx = status?.code in setOf(502, 503, 504) ||
+                    (fromRegFailure && (status == null || status.state == RegState.REGISTERING))
                 try {
-                    val credentials = withContext(Dispatchers.IO) {
-                        jio.renewCredentials(provisioning.router, deviceName, provisioning.mode)
+                    val updated = performRenewal(account, provisioning, sip5xxFailed = sip5xx)
+                    if (sip5xx) {
+                        engine.recycleIdleTransports()
                     }
-                    val completedAt = System.currentTimeMillis() / 1000
-                    lastRenewSuccessAt[account.id] = completedAt
-                    cooldownUntil[account.id] = completedAt + 60L
-                    val updated = JioRouter.applyCredentials(account, credentials, provisioning.router)
-                        .copy(provisioning = provisioning.copy(expiresAt = credentials.validity?.let { completedAt + it }))
                     saveAccount(updated)
                 } catch (refused: JioException) {
                     Log.w("JioCallApp", "Router credential renewal refused for ${account.title()}: ${refused.message}")
-                    cooldownUntil[account.id] = now + 300L
+                    if (refused.status in 400..499) {
+                        refused4xxUntil[account.id] = now + 300L
+                    } else {
+                        // 5xx and connection errors are short-lived; do not hide the
+                        // reconnect button for five minutes because of them.
+                        cooldownUntil[account.id] = now + if (refused.status in 500..599) 20L else 10L
+                    }
                 } catch (ioError: Exception) {
                     // Transient offline/Wi-Fi startup error: allow fast retry as soon as NetworkCallback fires.
                     Log.d("JioCallApp", "Router unreachable during renewal for ${account.title()}: ${ioError.message}")
@@ -473,5 +554,143 @@ class App : Application() {
                 }
             }
         }
+    }
+
+    private suspend fun performRenewal(
+        account: Account,
+        provisioning: Provisioning,
+        sip5xxFailed: Boolean,
+    ): Account {
+        val renewed = renewWithFallback(account, provisioning, sip5xxFailed)
+        val completedAt = System.currentTimeMillis() / 1000
+        lastRenewSuccessAt[account.id] = completedAt
+        refused4xxUntil.remove(account.id)
+        cooldownUntil[account.id] = completedAt + 60L
+        if (renewed.mode == JioMode.PERMANENT) {
+            lastPermanentRenewAt[account.id] = completedAt
+        } else {
+            lastPermanentRenewAt.remove(account.id)
+        }
+        val updatedProvisioning = provisioning.copy(
+            router = renewed.host,
+            mode = renewed.mode,
+            autoRefresh = if (renewed.mode == JioMode.TEMPORARY) true else provisioning.autoRefresh,
+            expiresAt = renewed.credentials.validity?.let { completedAt + it },
+        )
+        return JioRouter.applyCredentials(account, renewed.credentials, renewed.host)
+            .copy(provisioning = updatedProvisioning)
+    }
+
+    private data class RenewedCredentials(
+        val host: String,
+        val credentials: JioRouter.Credentials,
+        val mode: JioMode,
+    )
+
+    /** Renews the account's credentials, trying all router addresses.
+     *  - If a permanent registration was explicitly refused by the router (401/403), falls
+     *    back to temporary credentials so calls recover without requiring an OTP flow.
+     *  - If a permanent account just renewed credentials yet SIP immediately failed with
+     *    502/503/504 again, tries temporary credentials too when they differ. */
+    private suspend fun renewWithFallback(
+        account: Account,
+        provisioning: Provisioning,
+        sip5xxFailed: Boolean,
+    ): RenewedCredentials {
+        val now = System.currentTimeMillis() / 1000
+        val recentPermRenew = lastPermanentRenewAt[account.id]?.let { now - it in 10L..180L } == true
+        return try {
+            val (host, credentials) = withContext(Dispatchers.IO) {
+                jio.renewCredentialsAtAnyHost(provisioning.router, deviceName, provisioning.mode)
+            }
+            if (provisioning.mode == JioMode.PERMANENT && sip5xxFailed && recentPermRenew) {
+                val tempAttempt = runCatching {
+                    withContext(Dispatchers.IO) {
+                        jio.renewCredentialsAtAnyHost(provisioning.router, deviceName, JioMode.TEMPORARY)
+                    }
+                }.getOrNull()
+                if (tempAttempt != null && tempAttempt.second != credentials) {
+                    Log.w(
+                        "JioCallApp",
+                        "Permanent credentials for ${account.title()} repeatedly failed with 5xx; switching to temporary credentials via ${tempAttempt.first}",
+                    )
+                    return RenewedCredentials(tempAttempt.first, tempAttempt.second, JioMode.TEMPORARY)
+                }
+            }
+            RenewedCredentials(host, credentials, provisioning.mode)
+        } catch (refused: JioException) {
+            if (provisioning.mode != JioMode.PERMANENT || (refused.status != 401 && refused.status != 403)) {
+                throw refused
+            }
+            Log.w(
+                "JioCallApp",
+                "Permanent credentials refused for ${account.title()} (${refused.status}); trying temporary credentials",
+            )
+            val (host, credentials) = withContext(Dispatchers.IO) {
+                jio.renewCredentialsAtAnyHost(provisioning.router, deviceName, JioMode.TEMPORARY)
+            }
+            Log.i("JioCallApp", "Temporary credentials obtained for ${account.title()} via $host")
+            RenewedCredentials(host, credentials, JioMode.TEMPORARY)
+        }
+    }
+
+    private fun currentSipNetworkIpSignature(cm: ConnectivityManager?): String {
+        if (cm != null) {
+            val nonCellularAddrs = mutableListOf<InetAddress>()
+            val fallbackAddrs = mutableListOf<InetAddress>()
+            @Suppress("DEPRECATION")
+            val networks = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+            for (net in networks) {
+                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+                val addrs = runCatching { cm.getLinkProperties(net)?.linkAddresses }.getOrNull().orEmpty()
+                    .mapNotNull { it.address }
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) {
+                    nonCellularAddrs += addrs
+                } else {
+                    fallbackAddrs += addrs
+                }
+            }
+            val selected = if (nonCellularAddrs.isNotEmpty()) nonCellularAddrs else fallbackAddrs
+            val sig = collectUsableIpSignature(selected)
+            if (sig.isNotEmpty()) return sig
+        }
+        return usableInterfaceIpSignature()
+    }
+
+    companion object {
+        internal fun isUsableInterfaceAddress(addr: InetAddress): Boolean =
+            !addr.isLoopbackAddress &&
+                !addr.isLinkLocalAddress &&
+                !addr.isAnyLocalAddress &&
+                !addr.isMulticastAddress
+
+        internal fun collectUsableIpSignature(addresses: Iterable<InetAddress>): String =
+            addresses
+                .asSequence()
+                .filter(::isUsableInterfaceAddress)
+                .mapNotNull { it.hostAddress?.substringBefore('%') }
+                .distinct()
+                .sorted()
+                .joinToString(",")
+
+        internal fun usableInterfaceIpSignature(): String = runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching ""
+            val addrs = mutableListOf<InetAddress>()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val ifAddrs = iface.inetAddresses
+                while (ifAddrs.hasMoreElements()) {
+                    addrs += ifAddrs.nextElement()
+                }
+            }
+            collectUsableIpSignature(addrs)
+        }.getOrDefault("")
+
+        internal fun shouldNotifyIpChange(previousSignature: String, currentSignature: String): Boolean =
+            currentSignature.isNotEmpty() && previousSignature != currentSignature
     }
 }

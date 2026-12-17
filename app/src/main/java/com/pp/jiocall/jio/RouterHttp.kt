@@ -37,6 +37,7 @@ internal object RouterHttp {
         path: String,
         headers: List<Pair<String, String>> = emptyList(),
         secure: Boolean = false,
+        ioTimeoutMs: Int = IO_TIMEOUT_MS,
     ): Response {
         val target = host.trim()
         val address = try {
@@ -49,7 +50,7 @@ internal object RouterHttp {
         try {
             raw.tcpNoDelay = true
             raw.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
-            raw.soTimeout = IO_TIMEOUT_MS
+            raw.soTimeout = ioTimeoutMs
         } catch (e: Exception) {
             runCatching { raw.close() }
             throw JioException("cannot reach $target: ${e.message}")

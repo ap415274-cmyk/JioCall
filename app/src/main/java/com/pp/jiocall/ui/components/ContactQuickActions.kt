@@ -41,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,6 +50,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -80,12 +82,12 @@ internal object ContactActions {
 
     /**
      * Converts a phone number into digits suitable for `https://wa.me/<digits>`.
-     * Returns null for short/service codes (fewer than 7 digits).
+     * Returns null for short/service codes (fewer than 10 digits or more than 15).
      */
     internal fun formatWhatsAppDigits(number: String): String? {
         val normalized = PhoneUtils.normalizeForDialing(number).ifEmpty { number }
         val digits = normalized.filter(Char::isDigit)
-        return if (digits.length >= 7) digits else null
+        return if (digits.length in 10..15) digits else null
     }
 
     /**
@@ -135,6 +137,21 @@ internal object ContactActions {
     }
 
     fun whatsAppAccentColor(): Color = WHATSAPP_GREEN
+
+    /** Opens the phone's SMS app with this number filled in. */
+    fun openSms(context: Context, number: String) {
+        if (number.isBlank()) {
+            Toast.makeText(context, "No phone number to message", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val uri = "smsto:${number.trim()}".toUri()
+        val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            Toast.makeText(context, "No messaging app found", Toast.LENGTH_SHORT).show()
+        }
+    }
 }
 
 @Stable
@@ -143,6 +160,10 @@ class RecordingPlaybackController(
     private val getHasActiveCall: () -> Boolean,
 ) {
     var playingPath by mutableStateOf<String?>(null)
+        private set
+    var positionMs by mutableIntStateOf(0)
+        private set
+    var durationMs by mutableIntStateOf(0)
         private set
     var availableRecordings by mutableStateOf<Set<String>>(emptySet())
         internal set
@@ -177,7 +198,27 @@ class RecordingPlaybackController(
         runCatching { player?.release() }
         player = null
         playingPath = null
+        positionMs = 0
+        durationMs = 0
         abandonFocus()
+    }
+
+    /** Reads the current playback position. Call while a recording is playing. */
+    fun refreshProgress() {
+        val mp = player ?: return
+        runCatching {
+            if (playingPath != null && mp.isPlaying) {
+                positionMs = mp.currentPosition
+                durationMs = mp.duration.coerceAtLeast(0)
+            }
+        }
+    }
+
+    /** Jumps to a position in the recording that is playing. */
+    fun seekTo(ms: Int) {
+        val mp = player ?: return
+        runCatching { mp.seekTo(ms.coerceAtLeast(0)) }
+        positionMs = ms.coerceAtLeast(0)
     }
 
     fun toggle(path: String) {
@@ -202,6 +243,8 @@ class RecordingPlaybackController(
                 setDataSource(path)
                 setOnPreparedListener { mp ->
                     if (player === mp && !getHasActiveCall()) {
+                        durationMs = mp.duration.coerceAtLeast(0)
+                        positionMs = 0
                         mp.start()
                     } else {
                         if (player === mp) {
@@ -216,6 +259,8 @@ class RecordingPlaybackController(
                     if (player === mp) {
                         playingPath = null
                         player = null
+                        positionMs = 0
+                        durationMs = 0
                         abandonFocus()
                     }
                     runCatching { mp.release() }
@@ -262,6 +307,13 @@ fun rememberRecordingPlaybackController(
     LaunchedEffect(hasActiveCall) {
         if (hasActiveCall) {
             controller.stop()
+        }
+    }
+
+    LaunchedEffect(controller.playingPath) {
+        while (controller.playingPath != null) {
+            controller.refreshProgress()
+            kotlinx.coroutines.delay(250)
         }
     }
 
@@ -317,6 +369,13 @@ data class HistoryTarget(
     val number: String,
 )
 
+internal fun formatPlaybackTime(ms: Int): String {
+    val totalSeconds = (ms / 1000).coerceAtLeast(0)
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    return String.format(java.util.Locale.US, "%d:%02d", minutes, seconds)
+}
+
 /**
  * Google Phone / Samsung One UI expandable inline quick-action menu displayed
  * underneath a tapped Contact or Recent call item.
@@ -333,6 +392,8 @@ fun ExpandableContactActions(
     recentCount: Int = 0,
     subtitle: String? = null,
     whatsAppEnabled: Boolean? = null,
+    onVideoCall: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
 
@@ -411,6 +472,35 @@ fun ExpandableContactActions(
                         onClick = onCall,
                         modifier = Modifier.weight(1f),
                     )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onVideoCall != null) {
+                        ActionPill(
+                            iconRes = R.drawable.ic_videocam,
+                            label = "Video",
+                            iconTint = GooglePhoneColors.highlight(isDark),
+                            badgeBg = GooglePhoneColors.highlight(isDark).copy(alpha = 0.14f),
+                            textColor = GooglePhoneColors.textPrimary(isDark),
+                            enabled = hasNumber,
+                            onClick = onVideoCall,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    ActionPill(
+                        iconRes = R.drawable.ic_message,
+                        label = "Message",
+                        iconTint = GooglePhoneColors.highlight(isDark),
+                        badgeBg = GooglePhoneColors.keyBg(isDark),
+                        textColor = GooglePhoneColors.textPrimary(isDark),
+                        enabled = hasNumber,
+                        onClick = { ContactActions.openSms(context, number) },
+                        modifier = Modifier.weight(1f),
+                    )
                     ActionPill(
                         iconRes = R.drawable.ic_whatsapp,
                         label = "WhatsApp",
@@ -421,10 +511,22 @@ fun ExpandableContactActions(
                             GooglePhoneColors.keyBg(isDark)
                         },
                         textColor = if (waEnabled) GooglePhoneColors.textPrimary(isDark) else GooglePhoneColors.textSecondary(isDark),
-                        enabled = hasNumber,
+                        enabled = hasNumber && waEnabled,
                         onClick = { ContactActions.openWhatsApp(context, number) },
                         modifier = Modifier.weight(1f),
                     )
+                    if (onDelete != null) {
+                        ActionPill(
+                            iconRes = R.drawable.ic_delete,
+                            label = "Delete",
+                            iconTint = Color(0xFFE53935),
+                            badgeBg = Color(0xFFE53935).copy(alpha = 0.12f),
+                            textColor = GooglePhoneColors.textPrimary(isDark),
+                            enabled = true,
+                            onClick = onDelete,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
         }
@@ -487,6 +589,7 @@ fun CallHistoryDialog(
     playback: RecordingPlaybackController,
     onCall: () -> Unit,
     onDismiss: () -> Unit,
+    onDeleteEntry: ((CallLogEntry) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val formattedNumber = remember(target.number) {
@@ -514,6 +617,39 @@ fun CallHistoryDialog(
                     color = GooglePhoneColors.textSecondary(isDark),
                 )
             } else {
+                val playingHere = history.any { it.recordingPath != null && it.recordingPath == playback.playingPath }
+                if (playingHere) {
+                    Column(modifier = Modifier.padding(bottom = 8.dp)) {
+                        val total = playback.durationMs.coerceAtLeast(1)
+                        val livePos = playback.positionMs.coerceIn(0, total)
+                        var draggingPos by remember(playback.playingPath) { mutableStateOf<Float?>(null) }
+                        val shownPos = (draggingPos?.toInt() ?: livePos).coerceIn(0, total)
+                        Slider(
+                            value = shownPos.toFloat(),
+                            onValueChange = { draggingPos = it },
+                            onValueChangeFinished = {
+                                draggingPos?.let { playback.seekTo(it.toInt()) }
+                                draggingPos = null
+                            },
+                            valueRange = 0f..total.toFloat(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = formatPlaybackTime(shownPos),
+                                fontSize = 11.sp,
+                                color = GooglePhoneColors.textSecondary(isDark),
+                            )
+                            Text(
+                                text = formatPlaybackTime(total),
+                                fontSize = 11.sp,
+                                color = GooglePhoneColors.textSecondary(isDark),
+                            )
+                        }
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -527,7 +663,7 @@ fun CallHistoryDialog(
                         ) {
                             Text(
                                 text = when {
-                                    item.missed -> "↙"
+                                    item.missed -> "✕"
                                     item.outgoing -> "↗"
                                     else -> "↙"
                                 },
@@ -582,6 +718,24 @@ fun CallHistoryDialog(
                                         contentDescription = if (isPlaying) "Stop Recording" else "Play Recording",
                                         tint = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
                                         modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                            }
+                            if (onDeleteEntry != null) {
+                                IconButton(
+                                    onClick = {
+                                        if (item.recordingPath != null && playback.playingPath == item.recordingPath) {
+                                            playback.stop()
+                                        }
+                                        onDeleteEntry(item)
+                                    },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_delete),
+                                        contentDescription = "Delete call",
+                                        tint = GooglePhoneColors.textSecondary(isDark),
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
                             }

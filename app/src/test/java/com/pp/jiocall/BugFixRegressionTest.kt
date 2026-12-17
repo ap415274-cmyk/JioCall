@@ -23,6 +23,7 @@ import com.pp.jiocall.sip.SipEngine
 import com.pp.jiocall.sip.SipMessage
 import com.pp.jiocall.sip.SipTransport
 import com.pp.jiocall.sip.planMedia
+import com.pp.jiocall.ui.extractDialableFromClipboard
 import com.pp.jiocall.ui.shouldShowVideoCallScreen
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -973,6 +974,51 @@ class BugFixRegressionTest {
             runCatching { server.close() }
             rxThread.join(1000)
         }
+    }
+
+    @Test
+    fun resolveForegroundTypeRequiresVideoFlagForCameraServiceType() {
+        val sdk = android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        val audioOnly = CallService.resolveForegroundType(
+            mode = CallService.MODE_ONGOING,
+            hasMicPermission = true,
+            sdkInt = sdk,
+            hasCameraPermission = true,
+            isVideoCall = false,
+        )
+        assertTrue(
+            "Audio calls must include MICROPHONE",
+            (audioOnly and android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0,
+        )
+        assertEquals(
+            "Audio calls must NOT request CAMERA foreground service type",
+            0,
+            audioOnly and android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+        )
+
+        val videoCall = CallService.resolveForegroundType(
+            mode = CallService.MODE_ONGOING,
+            hasMicPermission = true,
+            sdkInt = sdk,
+            hasCameraPermission = true,
+            isVideoCall = true,
+        )
+        assertTrue(
+            "Video calls with CAMERA permission must include CAMERA",
+            (videoCall and android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0,
+        )
+    }
+
+    @Test
+    fun dialerClipboardExtractionHandlesNumbersTelUriAndIgnoresPlainText() {
+        assertEquals("198", extractDialableFromClipboard("198"))
+        assertEquals("+919876543210", extractDialableFromClipboard("  +91 (987) 654-3210 "))
+        assertEquals("+919876543210", extractDialableFromClipboard("tel:+91 98765-43210"))
+        assertEquals("sip:support@ims.jio.com", extractDialableFromClipboard("sip:support@ims.jio.com"))
+        assertEquals("*123#", extractDialableFromClipboard("*123#"))
+        assertEquals("", extractDialableFromClipboard("Hello world"))
+        assertEquals("", extractDialableFromClipboard("+"))
+        assertEquals("", extractDialableFromClipboard(null))
     }
 
     private fun stubContext(): Context {

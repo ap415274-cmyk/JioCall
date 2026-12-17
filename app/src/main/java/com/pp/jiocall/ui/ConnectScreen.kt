@@ -182,7 +182,7 @@ fun ConnectScreen(
                                 error = null
                                 step = ConnectStep.Checking(host)
                                 runCatching { jio.requestAccount(host) }
-                                    .onSuccess { step = ConnectStep.Found(host, it) }
+                                    .onSuccess { step = ConnectStep.Found(jio.numericHost(host), it) }
                                     .onFailure {
                                         error = it.message
                                         step = ConnectStep.AskHost

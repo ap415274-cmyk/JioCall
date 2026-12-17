@@ -2,6 +2,7 @@ package com.pp.jiocall
 
 import android.Manifest
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
@@ -49,6 +50,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -60,6 +64,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -83,7 +88,11 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pp.jiocall.data.Account
@@ -104,13 +113,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class MainActivity : ComponentActivity() {
     private val intentNumber = MutableStateFlow<String?>(null)
     private val openCallRequest = MutableStateFlow(0)
+    private val openRecentsRequest = MutableStateFlow(0)
+    private val autoCallRequest = MutableStateFlow<Pair<String, Boolean>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        intentNumber.value = extractNumberFromIntent(intent)
-        if (intent?.getBooleanExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_CALL, false) == true) {
-            openCallRequest.value += 1
-        }
+        readIntentExtras(intent)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -120,12 +128,28 @@ class MainActivity : ComponentActivity() {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
             JioCallTheme(darkTheme = settings.darkMode, manageSystemBars = false) {
                 val context = LocalContext.current
+                val app = context.applicationContext as? App
+                var showFullScreenAsk by rememberSaveable { mutableStateOf(false) }
+                var permissionsChecked by remember { mutableStateOf(false) }
+                // Android 14+ blocks full-screen incoming call pop-ups until the user allows them.
+                fun askFullScreenIfNeeded() {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        val nm = context.getSystemService(NotificationManager::class.java)
+                        val dismissed = app?.store?.isFullScreenPromptDismissed() == true
+                        if (nm != null && !nm.canUseFullScreenIntent() && !dismissed) {
+                            showFullScreenAsk = true
+                        }
+                    }
+                }
                 val permissions = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),
                 ) { grants ->
+                    permissionsChecked = true
                     if (grants[Manifest.permission.READ_CONTACTS] == true) {
-                        (context.applicationContext as? App)?.importContactsIfNeeded()
+                        app?.importContactsIfNeeded()
                     }
+                    // Ask for full-screen alerts only after the normal permission prompts finish.
+                    askFullScreenIfNeeded()
                 }
                 LaunchedEffect(Unit) {
                     val wanted = buildList {
@@ -141,17 +165,65 @@ class MainActivity : ComponentActivity() {
                     }.filter {
                         ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
                     }
-                    if (wanted.isNotEmpty()) permissions.launch(wanted.toTypedArray())
+                    if (wanted.isNotEmpty()) {
+                        permissions.launch(wanted.toTypedArray())
+                    } else {
+                        permissionsChecked = true
+                        askFullScreenIfNeeded()
+                    }
                 }
                 val externalDialNumber by intentNumber.collectAsStateWithLifecycle()
                 val openCallTrigger by openCallRequest.collectAsStateWithLifecycle()
+                val openRecentsTrigger by openRecentsRequest.collectAsStateWithLifecycle()
+                val autoCall by autoCallRequest.collectAsStateWithLifecycle()
                 MainContent(
                     viewModel = viewModel,
                     settings = settings,
                     externalDialNumber = externalDialNumber,
                     openCallTrigger = openCallTrigger,
+                    openRecentsTrigger = openRecentsTrigger,
+                    autoCall = if (permissionsChecked) autoCall else null,
                     onExternalNumberConsumed = { intentNumber.value = null },
+                    onAutoCallConsumed = { autoCallRequest.value = null },
                 )
+                if (showFullScreenAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            showFullScreenAsk = false
+                            app?.store?.setFullScreenPromptDismissed(true)
+                        },
+                        title = { Text("Allow full-screen call alerts") },
+                        text = {
+                            Text(
+                                "To show incoming calls on the lock screen, allow JioCall to show full-screen notifications. " +
+                                    "Tap Allow, then turn on the full-screen notifications switch for JioCall.",
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    showFullScreenAsk = false
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                                "package:${context.packageName}".toUri(),
+                                            ),
+                                        )
+                                    }
+                                },
+                            ) { Text("Allow") }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    showFullScreenAsk = false
+                                    app?.store?.setFullScreenPromptDismissed(true)
+                                },
+                            ) { Text("Not now") }
+                        },
+                    )
+                }
             }
         }
     }
@@ -164,9 +236,29 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        readIntentExtras(intent)
+    }
+
+    private fun readIntentExtras(intent: Intent?) {
+        if (intent == null) return
         intentNumber.value = extractNumberFromIntent(intent)
         if (intent.getBooleanExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_CALL, false)) {
             openCallRequest.value += 1
+            intent.removeExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_CALL)
+        }
+        if (intent.getBooleanExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_RECENTS, false)) {
+            openRecentsRequest.value += 1
+            intent.removeExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_RECENTS)
+        }
+        val autoNumber = intent.getStringExtra(com.pp.jiocall.sip.CallService.EXTRA_AUTO_CALL_NUMBER)
+        if (!autoNumber.isNullOrBlank()) {
+            autoCallRequest.value = autoNumber to intent.getBooleanExtra(
+                com.pp.jiocall.sip.CallService.EXTRA_AUTO_CALL_VIDEO,
+                false,
+            )
+            // Consume once so a rotation or activity recreation does not dial again.
+            intent.removeExtra(com.pp.jiocall.sip.CallService.EXTRA_AUTO_CALL_NUMBER)
+            intent.removeExtra(com.pp.jiocall.sip.CallService.EXTRA_AUTO_CALL_VIDEO)
         }
     }
 
@@ -198,7 +290,10 @@ private fun MainContent(
     settings: com.pp.jiocall.data.AppSettings = viewModel.settings.collectAsStateWithLifecycle().value,
     externalDialNumber: String? = null,
     openCallTrigger: Int = 0,
+    openRecentsTrigger: Int = 0,
+    autoCall: Pair<String, Boolean>? = null,
     onExternalNumberConsumed: () -> Unit = {},
+    onAutoCallConsumed: () -> Unit = {},
 ) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val calls by viewModel.calls.collectAsStateWithLifecycle()
@@ -248,6 +343,25 @@ private fun MainContent(
     }
     var route by rememberSaveable(stateSaver = routeSaver) { mutableStateOf<Route?>(null) }
     var isCallMinimized by rememberSaveable { mutableStateOf(false) }
+    var recentsHistoryOpen by remember { mutableStateOf(false) }
+    var contactsHistoryOpen by remember { mutableStateOf(false) }
+    val historyOverlayOpen = (pagerState.currentPage == 1 && recentsHistoryOpen) ||
+        (pagerState.currentPage == 2 && contactsHistoryOpen)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isActivityResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isActivityResumed = true
+                Lifecycle.Event.ON_PAUSE -> isActivityResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val snackbar = remember { SnackbarHostState() }
     val hasActiveCall = call != null
     val sharedPlayback = com.pp.jiocall.ui.components.rememberRecordingPlaybackController(
@@ -301,6 +415,7 @@ private fun MainContent(
     val keyboardController = LocalSoftwareKeyboardController.current
     val fullScreenDarkCall = call != null && !isCallMinimized
     val showTopCallBar = call != null && isCallMinimized
+    val unreadMissed = calls.count { it.missed && it.unread }
 
     fun dismissKeyboardAndFocus() {
         focusManager.clearFocus(force = true)
@@ -310,6 +425,16 @@ private fun MainContent(
         view.clearFocus()
     }
 
+    // Back from Recents or Contacts returns to the Dial tab instead of closing the app.
+    // Declared before the pager content so inner screens (history page, expanded menu, call)
+    // get the first chance to handle Back.
+    BackHandler(enabled = route == null && call == null && pagerState.currentPage != 0) {
+        dismissKeyboardAndFocus()
+        pagerScope.launch {
+            pagerState.animateScrollToPage(0, animationSpec = tween(280, easing = FastOutSlowInEasing))
+        }
+    }
+
     LaunchedEffect(fullScreenDarkCall, openCallTrigger, route) {
         dismissKeyboardAndFocus()
     }
@@ -317,6 +442,26 @@ private fun MainContent(
         androidx.compose.runtime.snapshotFlow { pagerState.settledPage }.collect {
             dismissKeyboardAndFocus()
         }
+    }
+    // Missed calls are cleared only when Recents is actively visible to the user.
+    LaunchedEffect(pagerState.settledPage, route, call, isActivityResumed) {
+        if (isActivityResumed && pagerState.settledPage == 1 && route == null && call == null) {
+            viewModel.markMissedCallsSeen()
+        }
+    }
+    LaunchedEffect(openRecentsTrigger) {
+        if (openRecentsTrigger > 0) {
+            viewModel.markMissedCallsSeen()
+            route = null
+            pagerScope.launch { pagerState.animateScrollToPage(1) }
+        }
+    }
+    LaunchedEffect(autoCall) {
+        val request = autoCall ?: return@LaunchedEffect
+        dismissKeyboardAndFocus()
+        viewModel.markMissedCallsSeen()
+        viewModel.dial(request.first, video = request.second)
+        onAutoCallConsumed()
     }
 
     if (!view.isInEditMode) {
@@ -395,6 +540,7 @@ private fun MainContent(
                             onToggleMute = { viewModel.toggleMute() },
                             onToggleSpeaker = { viewModel.toggleSpeaker() },
                             onAnswer = { viewModel.answer() },
+                            onAnswerVideo = { viewModel.answerWithVideo() },
                             qualityFlow = viewModel.callQuality,
                         )
                     }
@@ -420,10 +566,11 @@ private fun MainContent(
                         if (!fullScreenDarkCall) SnackbarHost(snackbar)
                     },
                     bottomBar = {
-                        if ((call == null || isCallMinimized) && route == null) {
+                        if ((call == null || isCallMinimized) && route == null && !historyOverlayOpen) {
                             JioCallBottomNavigationBar(
                                 pagerState = pagerState,
                                 isDark = settings.darkMode,
+                                unreadMissed = unreadMissed,
                                 onSelectTab = { index ->
                                     dismissKeyboardAndFocus()
                                     if (index == 0) {
@@ -473,6 +620,26 @@ private fun MainContent(
                         { entry: com.pp.jiocall.data.CallLogEntry ->
                             dismissKeyboardAndFocus()
                             viewModel.callBack(entry)
+                            Unit
+                        }
+                    }
+                    val videoFromRecents = remember(viewModel) {
+                        { entry: com.pp.jiocall.data.CallLogEntry ->
+                            dismissKeyboardAndFocus()
+                            viewModel.callBackVideo(entry)
+                            Unit
+                        }
+                    }
+                    val deleteCallEntry = remember(viewModel) {
+                        { entry: com.pp.jiocall.data.CallLogEntry ->
+                            viewModel.deleteCall(entry.id)
+                            Unit
+                        }
+                    }
+                    val videoFromContacts = remember(viewModel) {
+                        { number: String ->
+                            dismissKeyboardAndFocus()
+                            viewModel.dialVideo(number)
                             Unit
                         }
                     }
@@ -541,6 +708,10 @@ private fun MainContent(
                                     hasActiveCall = hasActiveCall,
                                     precomputedItems = recentsUi,
                                     sharedPlayback = sharedPlayback,
+                                    onVideoCall = videoFromRecents,
+                                    onDeleteCall = deleteCallEntry,
+                                    onHistoryVisibilityChanged = { recentsHistoryOpen = it },
+                                    dismissHistorySignal = openRecentsTrigger,
                                 )
 
                                 2 -> ContactsScreen(
@@ -559,6 +730,9 @@ private fun MainContent(
                                     precomputedRows = contactRowsUi,
                                     sharedPlayback = sharedPlayback,
                                     onSyncContactsIfNeeded = remember(viewModel) { { viewModel.importContactsIfNeeded() } },
+                                    onVideoCall = videoFromContacts,
+                                    onDeleteCall = deleteCallEntry,
+                                    onHistoryVisibilityChanged = { contactsHistoryOpen = it },
                                 )
                             }
                         }
@@ -747,6 +921,7 @@ private fun MainContent(
 private fun JioCallBottomNavigationBar(
     pagerState: PagerState,
     isDark: Boolean,
+    unreadMissed: Int,
     onSelectTab: (Int) -> Unit,
 ) {
     val selectedPage = pagerState.targetPage
@@ -780,7 +955,22 @@ private fun JioCallBottomNavigationBar(
             NavigationBarItem(
                 selected = selectedPage == 1,
                 onClick = { onSelectTab(1) },
-                icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Recents") },
+                icon = {
+                    BadgedBox(
+                        badge = {
+                            if (unreadMissed > 0) {
+                                Badge(
+                                    containerColor = Color(0xFFE53935),
+                                    contentColor = Color.White,
+                                ) {
+                                    Text(if (unreadMissed > 99) "99+" else unreadMissed.toString())
+                                }
+                            }
+                        },
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Recents") 
+                    }
+                },
                 label = { Text("Recents") },
                 colors = navColors,
             )

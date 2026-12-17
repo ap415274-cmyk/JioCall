@@ -1,5 +1,6 @@
 package com.pp.jiocall.sip
 
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -16,6 +17,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -23,11 +25,13 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.createBitmap
 import androidx.core.graphics.drawable.IconCompat
 import androidx.compose.ui.graphics.toArgb
 import com.pp.jiocall.App
 import com.pp.jiocall.MainActivity
 import com.pp.jiocall.R
+import com.pp.jiocall.data.CallLogEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,6 +53,7 @@ class CallService : Service() {
     private var lastStartedAt: Long? = null
     private var lastIsMuted: Boolean? = null
     private var lastIsSpeaker: Boolean? = null
+    private var lastIsVideo: Boolean? = null
 
     private var lastStatusTitle: String? = null
     private var lastStatusText: String? = null
@@ -59,6 +64,8 @@ class CallService : Service() {
     private var keepAliveScheduled = false
     private var keepAliveReceiverRegistered = false
     private var keepAliveWakeLock: PowerManager.WakeLock? = null
+    private var activeCallWakeLock: PowerManager.WakeLock? = null
+    private var activeCallWifiLock: WifiManager.WifiLock? = null
 
     private val keepAliveReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -107,11 +114,13 @@ class CallService : Service() {
                 call to isSpeaker
             }.collect { (call, isSpeaker) ->
                 if (call != null && !call.finished) {
+                    acquireActiveCallLocks()
                     val callerName = call.name.ifEmpty { call.number.ifEmpty { "Call" } }
                     if (shouldShowIncomingNotification(call)) {
                         val incomingText = if (call.videoOffered) "Incoming video call" else "Incoming call"
                         dispatchNotification(MODE_INCOMING, callerName, incomingText, 0L, false, false)
                     } else {
+                        val isVideo = call.video || call.videoActive || call.cameraOn || (call.answering && call.videoOffered)
                         val baseText = when (call.state) {
                             com.pp.jiocall.sip.CallState.DIALING -> "Dialing…"
                             com.pp.jiocall.sip.CallState.RINGING -> if (call.answering) "Connecting…" else "Ringing…"
@@ -121,9 +130,10 @@ class CallService : Service() {
                         }
                         // Name the SIP line so multi-account users can tell calls apart in the shade.
                         val statusText = if (call.accountTitle.isNotBlank()) "$baseText · ${call.accountTitle}" else baseText
-                        dispatchNotification(MODE_ONGOING, callerName, statusText, call.startedAt, call.muted, isSpeaker)
+                        dispatchNotification(MODE_ONGOING, callerName, statusText, call.startedAt, call.muted, isSpeaker, isVideo = isVideo)
                     }
                 } else {
+                    releaseActiveCallLocks()
                     val settings = app.settingsFlow.value
                     val hasEnabled = app.accountsFlow.value.any { it.enabled }
                     if (!settings.backgroundService || !hasEnabled) {
@@ -164,6 +174,7 @@ class CallService : Service() {
         lastStartedAt = null
         lastIsMuted = null
         lastIsSpeaker = null
+        lastIsVideo = null
     }
 
     private fun resolveIdleStatus(app: App): Pair<String, String> {
@@ -183,6 +194,7 @@ class CallService : Service() {
         runCatching {
             keepAliveWakeLock?.let { if (it.isHeld) it.release() }
         }
+        releaseActiveCallLocks()
         clearForegroundFlags()
         super.onDestroy()
     }
@@ -244,6 +256,47 @@ class CallService : Service() {
         }
     }
 
+    private fun acquireActiveCallLocks() {
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm != null) {
+                val wl = activeCallWakeLock ?: pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "JioCall::ActiveCallCpu",
+                ).apply {
+                    setReferenceCounted(false)
+                    activeCallWakeLock = this
+                }
+                if (!wl.isHeld) wl.acquire(2 * 60 * 60 * 1000L)
+            }
+        }
+        runCatching {
+            val wm = applicationContext.getSystemService(WifiManager::class.java)
+            if (wm != null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wifiLock = activeCallWifiLock ?: wm.createWifiLock(mode, "JioCall::ActiveCallWifi").apply {
+                    setReferenceCounted(false)
+                    activeCallWifiLock = this
+                }
+                if (!wifiLock.isHeld) wifiLock.acquire()
+            }
+        }
+    }
+
+    private fun releaseActiveCallLocks() {
+        runCatching {
+            activeCallWakeLock?.let { if (it.isHeld) it.release() }
+        }
+        runCatching {
+            activeCallWifiLock?.let { if (it.isHeld) it.release() }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         when (action) {
@@ -251,6 +304,7 @@ class CallService : Service() {
                 val engine = (application as? App)?.engine
                 val current = engine?.call?.value
                 val callerName = current?.name?.ifEmpty { current.number.ifEmpty { "Call" } } ?: "Call"
+                val isVideo = current?.videoOffered == true || current?.video == true || current?.cameraOn == true
                 // Promote to MICROPHONE foreground service BEFORE engine.answer() starts AudioRecord,
                 // preventing Android 11-16 from muting mic input when answered from notification/background.
                 dispatchNotification(
@@ -260,6 +314,7 @@ class CallService : Service() {
                     startedAt = current?.startedAt ?: 0L,
                     isMuted = false,
                     isSpeaker = engine?.speaker?.value ?: false,
+                    isVideo = isVideo,
                 )
                 engine?.answer()
                 val open = Intent(this, MainActivity::class.java).apply {
@@ -317,6 +372,7 @@ class CallService : Service() {
         val startedAt = intent?.getLongExtra(EXTRA_CALL_STARTED_AT, 0L) ?: 0L
         val isMuted = intent?.getBooleanExtra(EXTRA_IS_MUTED, false) ?: false
         val isSpeaker = intent?.getBooleanExtra(EXTRA_IS_SPEAKER, false) ?: false
+        val isVideo = intent?.getBooleanExtra(EXTRA_IS_VIDEO, false) ?: false
 
         if (mode == MODE_INCOMING || mode == MODE_ONGOING) {
             val currentCall = app?.engine?.call?.value
@@ -380,7 +436,7 @@ class CallService : Service() {
             }
         }
 
-        dispatchNotification(mode, title, text, startedAt, isMuted, isSpeaker)
+        dispatchNotification(mode, title, text, startedAt, isMuted, isSpeaker, isVideo)
         return START_STICKY
     }
 
@@ -391,6 +447,7 @@ class CallService : Service() {
         startedAt: Long,
         isMuted: Boolean,
         isSpeaker: Boolean,
+        isVideo: Boolean = false,
     ) {
         if (isForeground &&
             mode == lastMode &&
@@ -398,13 +455,14 @@ class CallService : Service() {
             text == lastText &&
             startedAt == lastStartedAt &&
             isMuted == lastIsMuted &&
-            isSpeaker == lastIsSpeaker
+            isSpeaker == lastIsSpeaker &&
+            isVideo == lastIsVideo
         ) {
             return
         }
 
         val notif = when (mode) {
-            MODE_INCOMING -> incomingNotification(title)
+            MODE_INCOMING -> incomingNotification(title, text)
             MODE_ONGOING -> ongoingNotification(title, text, startedAt, isMuted, isSpeaker)
             else -> {
                 ensureKeepAliveAlarmScheduled()
@@ -431,36 +489,40 @@ class CallService : Service() {
                 // Use remoteMessaging for idle registration keepalive so Android 15+ BOOT_COMPLETED
                 // never blocks startup; promote to PHONE_CALL / MICROPHONE only for active calls.
                 val type = resolveForegroundType(
-                    mode,
-                    hasMicPermission,
-                    Build.VERSION.SDK_INT,
-                    hasCameraPermission(this),
+                    mode = mode,
+                    hasMicPermission = hasMicPermission,
+                    sdkInt = Build.VERSION.SDK_INT,
+                    hasCameraPermission = hasCameraPermission(this),
+                    isVideoCall = isVideo,
                 )
                 if (!isForeground || currentType != type || currentNotificationId != targetId) {
                     val appliedType = try {
                         startForeground(targetId, notif, type)
                         type
                     } catch (se: SecurityException) {
-                        // Android 14+ may block adding MICROPHONE/CAMERA FGS from a strictly background transition;
-                        // keep call alive with PHONE_CALL FGS rather than leaving REMOTE_MESSAGING.
-                        val mediaMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                        val fallbackType = type and mediaMask.inv()
-                        if (fallbackType != 0 && fallbackType != type) {
-                            Log.w("CallService", "MICROPHONE FGS blocked (${se.message}); promoting PHONE_CALL only")
-                            try {
-                                startForeground(targetId, notif, fallbackType)
-                                fallbackType
-                            } catch (se2: SecurityException) {
-                                Log.w("CallService", "PHONE_CALL FGS fallback blocked: ${se2.message}")
-                                manager?.notify(targetId, notif)
-                                0
-                            }
-                        } else {
-                            Log.w("CallService", "FGS promotion blocked (${se.message})")
-                            manager?.notify(targetId, notif)
-                            0
+                        // Android 14+ may block CAMERA FGS from background even if CAMERA is granted;
+                        // drop CAMERA first so MICROPHONE FGS stays intact for audio capture.
+                        val cameraMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                        val withoutCamera = type and cameraMask.inv()
+                        val mediaMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or cameraMask
+                        val phoneCallOnly = type and mediaMask.inv()
+                        val candidates = listOf(withoutCamera, phoneCallOnly)
+                            .filter { it != 0 && it != type }
+                            .distinct()
+                        var startedType = 0
+                        for (candidate in candidates) {
+                            Log.w("CallService", "FGS promotion blocked (${se.message}); retrying with type=$candidate")
+                            val ok = runCatching {
+                                startForeground(targetId, notif, candidate)
+                                startedType = candidate
+                            }.isSuccess
+                            if (ok) break
                         }
+                        if (startedType == 0) {
+                            Log.w("CallService", "All FGS fallbacks blocked (${se.message})")
+                            manager?.notify(targetId, notif)
+                        }
+                        startedType
                     }
                     if (appliedType != 0) {
                         isForeground = true
@@ -506,6 +568,7 @@ class CallService : Service() {
             lastStartedAt = startedAt
             lastIsMuted = isMuted
             lastIsSpeaker = isSpeaker
+            lastIsVideo = isVideo
         } catch (e: Exception) {
             setMicrophoneForegroundActive(false, settled = mode == MODE_ONGOING)
             Log.e("CallService", "Failed to start or update foreground service: ${e.message}", e)
@@ -595,7 +658,7 @@ class CallService : Service() {
             .build()
     }
 
-    private fun incomingNotification(callerName: String): Notification {
+    private fun incomingNotification(callerName: String, subtitle: String = "Incoming call"): Notification {
         ensureChannels()
         val fullScreenIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -631,8 +694,8 @@ class CallService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_INCOMING)
             .setStyle(style)
             .addPerson(caller)
-            .setContentTitle("Incoming call")
-            .setContentText("Incoming call")
+            .setContentTitle(callerName)
+            .setContentText(subtitle)
             .setLargeIcon(avatarBitmap)
             .setSmallIcon(R.drawable.ic_call)
             .setColor(0xFF1B72E8.toInt())
@@ -729,7 +792,7 @@ class CallService : Service() {
         cachedAvatarBitmap?.takeIf { !it.isRecycled && cachedAvatarKey == cacheKey }?.let { return it }
 
         val size = 96
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(size, size)
         val canvas = Canvas(bmp)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bgColor }
         canvas.drawCircle(size / 2f, size / 2f, size / 2f, bgPaint)
@@ -795,16 +858,23 @@ class CallService : Service() {
                 },
             )
         }
+
+        ensureMissedChannel(this, manager)
     }
 
     companion object {
         private const val CHANNEL_STATUS = "calls"
         private const val CHANNEL_ONGOING = "calls_ongoing_v6"
         private const val CHANNEL_INCOMING = "calls_incoming_v5"
+        private const val CHANNEL_MISSED = "calls_missed_v1"
         private const val STATUS_NOTIFICATION_ID = 42
         private const val CALL_NOTIFICATION_ID = 43
+        private const val MISSED_NOTIFICATION_ID = 44
 
         const val EXTRA_OPEN_CALL = "open_call"
+        const val EXTRA_OPEN_RECENTS = "open_recents"
+        const val EXTRA_AUTO_CALL_NUMBER = "auto_call_number"
+        const val EXTRA_AUTO_CALL_VIDEO = "auto_call_video"
 
         const val MODE_STATUS = 0
         const val MODE_INCOMING = 1
@@ -817,12 +887,14 @@ class CallService : Service() {
         private const val EXTRA_CALL_STARTED_AT = "call_started_at"
         private const val EXTRA_IS_MUTED = "is_muted"
         private const val EXTRA_IS_SPEAKER = "is_speaker"
+        private const val EXTRA_IS_VIDEO = "is_video"
 
         const val ACTION_ANSWER = "com.pp.jiocall.ANSWER"
         const val ACTION_DECLINE = "com.pp.jiocall.DECLINE"
         const val ACTION_TOGGLE_MUTE = "com.pp.jiocall.TOGGLE_MUTE"
         const val ACTION_TOGGLE_SPEAKER = "com.pp.jiocall.TOGGLE_SPEAKER"
         const val ACTION_START = "com.pp.jiocall.START"
+        const val ACTION_MISSED_CLEAR = "com.pp.jiocall.MISSED_CLEAR"
         const val ACTION_KEEPALIVE_HEARTBEAT = "com.pp.jiocall.KEEPALIVE_HEARTBEAT"
         private const val KEEPALIVE_INTERVAL_MS = 15 * 60_000L
         private const val KEEPALIVE_WAKELOCK_MS = 20_000L
@@ -847,29 +919,180 @@ class CallService : Service() {
             }
         }
 
-        internal fun handleNotificationAction(context: Context, action: String) {
-            val app = context.applicationContext as? App ?: return
-            when (action) {
-                ACTION_DECLINE -> {
-                    val running = activeInstance
-                    if (running != null) {
-                        running.handleDeclineInternal()
-                    } else {
-                        app.engine.hangup()
-                        val remaining = app.engine.call.value
-                        if (remaining == null || remaining.finished) {
-                            cancelCallNotification(context)
+        private fun ensureMissedChannel(context: Context, manager: NotificationManager) {
+            if (manager.getNotificationChannel(CHANNEL_MISSED) != null) return
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_MISSED,
+                    "Missed Calls",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply {
+                    description = "Missed call alerts with Call back and Clear actions"
+                    setShowBadge(true)
+                    enableVibration(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                },
+            )
+        }
+
+        /** Shows or updates one grouped missed-call notification with an unread count badge. */
+        internal fun refreshMissedNotification(context: Context) {
+            runCatching {
+                val app = context.applicationContext as? App ?: return
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                val unread = app.store.loadCalls()
+                    .filter { it.missed && it.unread }
+                    .sortedByDescending { it.startedAt }
+                if (unread.isEmpty()) {
+                    manager.cancel(MISSED_NOTIFICATION_ID)
+                    return
+                }
+                ensureMissedChannel(context, manager)
+                val latest = unread.first()
+                val formatted = com.pp.jiocall.data.PhoneUtils.formatForDisplay(latest.number).ifBlank { latest.number }
+                val latestName = latest.name.ifBlank { formatted.ifBlank { "Unknown" } }
+                val title = if (unread.size == 1) latestName else "${unread.size} missed calls"
+                val text = if (unread.size == 1) {
+                    "Missed call • ${latest.formattedTimestamp()}"
+                } else {
+                    "Latest: $latestName • ${latest.formattedTimestamp()}"
+                }
+
+                val openRecents = PendingIntent.getActivity(
+                    context,
+                    30,
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        putExtra(EXTRA_OPEN_RECENTS, true)
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                val clearPending = PendingIntent.getBroadcast(
+                    context,
+                    31,
+                    Intent(context, CallActionReceiver::class.java).apply { action = ACTION_MISSED_CLEAR },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+
+                val builder = NotificationCompat.Builder(context, CHANNEL_MISSED)
+                    .setSmallIcon(R.drawable.ic_call)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setColor(0xFFE53935.toInt())
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setShowWhen(true)
+                    .setWhen(latest.startedAt)
+                    .setNumber(unread.size)
+                    .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+                    .setAutoCancel(true)
+                    .setContentIntent(openRecents)
+                    .setDeleteIntent(clearPending)
+
+                if (latest.number.isNotBlank()) {
+                    val callBack = PendingIntent.getActivity(
+                        context,
+                        32,
+                        Intent(context, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            putExtra(EXTRA_AUTO_CALL_NUMBER, latest.number)
+                            putExtra(EXTRA_AUTO_CALL_VIDEO, false)
+                        },
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                    )
+                    builder.addAction(R.drawable.ic_call, "Call back", callBack)
+                    val video = PendingIntent.getActivity(
+                        context,
+                        33,
+                        Intent(context, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            putExtra(EXTRA_AUTO_CALL_NUMBER, latest.number)
+                            putExtra(EXTRA_AUTO_CALL_VIDEO, true)
+                        },
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                    )
+                    builder.addAction(R.drawable.ic_videocam, "Video", video)
+                }
+                builder.addAction(R.drawable.ic_delete, "Clear", clearPending)
+
+                if (unread.size > 1) {
+                    val inbox = NotificationCompat.InboxStyle().setBigContentTitle(title)
+                    unread.take(5).forEach { e ->
+                        val n = e.name.ifBlank {
+                            com.pp.jiocall.data.PhoneUtils.formatForDisplay(e.number).ifBlank { e.number }
                         }
+                        inbox.addLine("$n • ${e.formattedTimestamp()}")
+                    }
+                    if (unread.size > 5) {
+                        inbox.setSummaryText("+${unread.size - 5} more missed calls")
+                    }
+                    builder.setStyle(inbox)
+                }
+
+                manager.notify(MISSED_NOTIFICATION_ID, builder.build())
+            }
+        }
+
+        internal fun notifyMissed(context: Context, entry: CallLogEntry) {
+            refreshMissedNotification(context)
+        }
+
+        internal fun clearMissedNotification(context: Context) {
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)?.cancel(MISSED_NOTIFICATION_ID)
+            }
+        }
+
+        internal fun handleNotificationAction(
+            context: Context,
+            action: String,
+            intent: Intent? = null,
+            onComplete: (() -> Unit)? = null,
+        ) {
+            val app = context.applicationContext as? App
+            if (app == null) {
+                onComplete?.invoke()
+                return
+            }
+            when (action) {
+                ACTION_MISSED_CLEAR -> {
+                    app.markMissedCallsSeen(sync = true, onFinished = onComplete)
+                }
+                ACTION_DECLINE -> {
+                    try {
+                        val running = activeInstance
+                        if (running != null) {
+                            running.handleDeclineInternal()
+                        } else {
+                            app.engine.hangup()
+                            val remaining = app.engine.call.value
+                            if (remaining == null || remaining.finished) {
+                                cancelCallNotification(context)
+                            }
+                        }
+                    } finally {
+                        onComplete?.invoke()
                     }
                 }
 
                 ACTION_TOGGLE_MUTE -> {
-                    app.engine.toggleMute()
+                    try {
+                        app.engine.toggleMute()
+                    } finally {
+                        onComplete?.invoke()
+                    }
                 }
 
                 ACTION_TOGGLE_SPEAKER -> {
-                    app.engine.toggleSpeaker()
+                    try {
+                        app.engine.toggleSpeaker()
+                    } finally {
+                        onComplete?.invoke()
+                    }
                 }
+
+                else -> onComplete?.invoke()
             }
         }
 
@@ -901,7 +1124,8 @@ class CallService : Service() {
             if (snap != null && !snap.finished) {
                 val title = snap.name.ifEmpty { snap.number.ifEmpty { "Call" } }
                 val status = if (snap.answered) "Ongoing call" else "Connecting…"
-                showOngoing(context, title, status, snap.startedAt, snap.muted, speaker)
+                val isVideo = snap.video || snap.videoActive || snap.cameraOn || (snap.answering && snap.videoOffered)
+                showOngoing(context, title, status, snap.startedAt, snap.muted, speaker, isVideo = isVideo)
             }
             val deadline = System.currentTimeMillis() + timeoutMs
             synchronized(micFgsLock) {
@@ -917,18 +1141,20 @@ class CallService : Service() {
         internal fun shouldShowIncomingNotification(call: CallSnapshot): Boolean =
             !call.outgoing && !call.answering && call.state == com.pp.jiocall.sip.CallState.RINGING
 
+        @SuppressLint("InlinedApi")
         internal fun resolveForegroundType(
             mode: Int,
             hasMicPermission: Boolean,
             sdkInt: Int,
             hasCameraPermission: Boolean = false,
+            isVideoCall: Boolean = false,
         ): Int = when {
             mode == MODE_STATUS && sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
             mode == MODE_ONGOING && hasMicPermission ->
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                    (if (hasCameraPermission) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
+                    (if (hasCameraPermission && isVideoCall) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
             else ->
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
         }
@@ -971,6 +1197,7 @@ class CallService : Service() {
             startedAt: Long,
             isMuted: Boolean,
             isSpeaker: Boolean,
+            isVideo: Boolean = false,
         ) {
             val intent = Intent(context, CallService::class.java).apply {
                 putExtra(EXTRA_MODE, MODE_ONGOING)
@@ -979,6 +1206,7 @@ class CallService : Service() {
                 putExtra(EXTRA_CALL_STARTED_AT, startedAt)
                 putExtra(EXTRA_IS_MUTED, isMuted)
                 putExtra(EXTRA_IS_SPEAKER, isSpeaker)
+                putExtra(EXTRA_IS_VIDEO, isVideo)
             }
             runCatching { ContextCompat.startForegroundService(context, intent) }
         }

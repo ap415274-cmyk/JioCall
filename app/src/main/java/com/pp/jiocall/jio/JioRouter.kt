@@ -262,4 +262,4 @@ object JioRouter {
         if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
 }
 
-class JioException(message: String) : Exception(message)
+class JioException(message: String, val status: Int = 0) : Exception(message)

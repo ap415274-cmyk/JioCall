@@ -2,9 +2,11 @@ package com.pp.jiocall
 
 import com.pp.jiocall.sip.AudioTxStallDetector
 import com.pp.jiocall.sip.DeadCallDetector
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 
 /**
  * The dead-call watchdog must only ever end a call that is provably dead:
@@ -143,5 +145,39 @@ class DeadCallDetectorTest {
             assertFalse(detector.observe(t, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = tx))
             tx += 50L
         }
+    }
+
+    @Test
+    fun `transport reconnect disarms dead-call watchdog so later silence never ends call`() {
+        val detector = DeadCallDetector()
+        // Drop detected at 5s while RX=10.
+        assertFalse(detector.feed(5_000L, rxPackets = 10L, dropAtMs = 5_000L))
+        assertFalse(detector.feed(9_000L, rxPackets = 10L, dropAtMs = 5_000L))
+
+        // Transport recovers at 11s -> transportDownSinceMs returns to 0L.
+        assertFalse(detector.feed(11_000L, rxPackets = 10L, dropAtMs = 0L))
+
+        // Even 60s of IVR/DTX silence afterward must never end the call while transport is up.
+        for (t in 13_000L..75_000L step 2_000L) {
+            assertFalse("must stay alive at ${t}ms", detector.feed(t, rxPackets = 10L, dropAtMs = 0L))
+        }
+    }
+
+    @Test
+    fun `usable IP signature filters loopback and link-local and detects real IP changes`() {
+        val addrs = listOf(
+            InetAddress.getByName("127.0.0.1"),
+            InetAddress.getByName("169.254.1.2"),
+            InetAddress.getByName("192.168.29.54"),
+            InetAddress.getByName("fe80::1"),
+            InetAddress.getByName("0.0.0.0"),
+        )
+        val sig = App.collectUsableIpSignature(addrs)
+        assertEquals("192.168.29.54", sig)
+
+        assertFalse(App.shouldNotifyIpChange(sig, "192.168.29.54"))
+        assertFalse(App.shouldNotifyIpChange(sig, ""))
+        assertTrue(App.shouldNotifyIpChange(sig, "192.168.29.99"))
+        assertTrue(App.shouldNotifyIpChange("", sig))
     }
 }

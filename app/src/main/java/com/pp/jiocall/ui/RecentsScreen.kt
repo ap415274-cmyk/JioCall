@@ -1,5 +1,6 @@
 package com.pp.jiocall.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
@@ -44,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -55,10 +57,8 @@ import com.pp.jiocall.data.Account
 import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.GooglePhoneColors
 import com.pp.jiocall.sip.AccountStatus
-import com.pp.jiocall.ui.components.CallHistoryDialog
 import com.pp.jiocall.ui.components.ContactAvatar
 import com.pp.jiocall.ui.components.ExpandableContactActions
-import com.pp.jiocall.ui.components.HistoryTarget
 import com.pp.jiocall.ui.components.RecordingPlaybackController
 import com.pp.jiocall.ui.components.rememberRecordingPlaybackController
 import kotlinx.coroutines.Dispatchers
@@ -93,6 +93,10 @@ fun RecentsScreen(
     hasActiveCall: Boolean = false,
     precomputedItems: List<RecentsItemUi>? = null,
     sharedPlayback: RecordingPlaybackController? = null,
+    onVideoCall: ((CallLogEntry) -> Unit)? = null,
+    onDeleteCall: ((CallLogEntry) -> Unit)? = null,
+    onHistoryVisibilityChanged: (Boolean) -> Unit = {},
+    dismissHistorySignal: Int = 0,
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var filterName by rememberSaveable { mutableStateOf(RecentsFilter.ALL.name) }
@@ -101,7 +105,29 @@ fun RecentsScreen(
     }
     var expandedKey by rememberSaveable { mutableStateOf<String?>(null) }
     var showClearDialog by remember { mutableStateOf(false) }
-    var historyModal by remember { mutableStateOf<Pair<HistoryTarget, RecentsItemUi>?>(null) }
+    var historyKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var historyFallbackTitle by rememberSaveable { mutableStateOf("") }
+    var historyFallbackNumber by rememberSaveable { mutableStateOf("") }
+    var historyFallbackAccount by rememberSaveable { mutableStateOf("") }
+    var pendingDelete by remember { mutableStateOf<CallLogEntry?>(null) }
+    fun clearHistory() {
+        historyKey = null
+        historyFallbackTitle = ""
+        historyFallbackNumber = ""
+        historyFallbackAccount = ""
+    }
+    // Back closes the open quick-action menu first, then clears search, then returns to Dial.
+    BackHandler(enabled = historyKey == null && expandedKey != null) { expandedKey = null }
+    BackHandler(enabled = historyKey == null && expandedKey == null && searchQuery.isNotEmpty()) { searchQuery = "" }
+    LaunchedEffect(historyKey != null) {
+        onHistoryVisibilityChanged(historyKey != null)
+    }
+    LaunchedEffect(dismissHistorySignal) {
+        if (dismissHistorySignal > 0) clearHistory()
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { onHistoryVisibilityChanged(false) }
+    }
 
     val playback = sharedPlayback ?: rememberRecordingPlaybackController(calls = calls, hasActiveCall = hasActiveCall)
 
@@ -151,7 +177,8 @@ fun RecentsScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 16.dp)
+                .focusProperties { canFocus = historyKey == null },
         ) {
             Spacer(Modifier.height(12.dp))
 
@@ -284,7 +311,7 @@ fun RecentsScreen(
                         val isExpanded = expandedKey == item.key
                         val displayName = item.displayName
                         val nameWithCount = if (item.count > 1) "$displayName (${item.count})" else displayName
-                        val isMissed = entry.missed
+                        val isMissed = item.latestMissed
 
                         Column(
                             modifier = Modifier
@@ -355,7 +382,7 @@ fun RecentsScreen(
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
                                                     text = when {
-                                                        isMissed -> "↙"
+                                                        isMissed -> "✕"
                                                         entry.outgoing -> "↗"
                                                         else -> "↙"
                                                     },
@@ -438,12 +465,29 @@ fun RecentsScreen(
                                         subtitle = if (item.showNumberSubtitle) item.formattedNumber else null,
                                         whatsAppEnabled = item.whatsAppEnabled,
                                         onShowAllRecents = {
-                                            historyModal = HistoryTarget(title = displayName, number = entry.number) to item
+                                            historyKey = item.key
+                                            historyFallbackTitle = displayName
+                                            historyFallbackNumber = entry.number
+                                            historyFallbackAccount = entry.accountTitle
                                         },
                                         onCall = {
                                             playback.stop()
                                             expandedKey = null
                                             onDial(entry)
+                                        },
+                                        onVideoCall = onVideoCall?.let { videoDial ->
+                                            {
+                                                playback.stop()
+                                                expandedKey = null
+                                                videoDial(entry)
+                                            }
+                                        },
+                                        onDelete = onDeleteCall?.let { delete ->
+                                            {
+                                                playback.stop()
+                                                expandedKey = null
+                                                pendingDelete = entry
+                                            }
                                         },
                                     )
                                 }
@@ -492,19 +536,69 @@ fun RecentsScreen(
             )
         }
 
-        historyModal?.let { (target, recentsItem) ->
-            CallHistoryDialog(
-                target = target,
-                history = recentsItem.matchingHistory,
+        if (historyKey != null) {
+            val liveItem = remember(historyKey, sourceItems, historyFallbackNumber) {
+                sourceItems.firstOrNull { it.key == historyKey }
+                    ?: sourceItems.firstOrNull {
+                        historyFallbackNumber.isNotBlank() &&
+                            (it.entry.number.trim() == historyFallbackNumber.trim() ||
+                                com.pp.jiocall.data.PhoneUtils.matches(it.entry.number, historyFallbackNumber))
+                    }
+            }
+            val liveTitle = liveItem?.displayName ?: historyFallbackTitle
+            val liveNumber = liveItem?.entry?.number ?: historyFallbackNumber
+            val liveHistory = remember(liveItem, calls, liveNumber) {
+                liveItem?.matchingHistory
+                    ?: com.pp.jiocall.ui.components.ContactActions.matchingHistory(calls, liveNumber)
+            }
+            val dialEntry = liveItem?.entry ?: CallLogEntry(
+                number = liveNumber,
+                name = liveTitle,
+                accountTitle = historyFallbackAccount,
+            )
+            CallHistoryScreen(
+                title = liveTitle,
+                number = liveNumber,
+                history = liveHistory,
                 isDark = isDark,
                 playback = playback,
                 onCall = {
                     playback.stop()
-                    historyModal = null
+                    clearHistory()
                     expandedKey = null
-                    onDial(recentsItem.entry)
+                    onDial(dialEntry)
                 },
-                onDismiss = { historyModal = null },
+                onDismiss = { clearHistory() },
+                onVideoCall = onVideoCall?.let { videoDial ->
+                    {
+                        playback.stop()
+                        clearHistory()
+                        expandedKey = null
+                        videoDial(dialEntry)
+                    }
+                },
+                onDeleteEntry = onDeleteCall?.let { delete ->
+                    { item -> delete(item) }
+                },
+            )
+        }
+
+        pendingDelete?.let { entry ->
+            AlertDialog(
+                onDismissRequest = { pendingDelete = null },
+                title = { Text("Delete this call?") },
+                text = { Text("This call and its recording will be removed from the call log.") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingDelete = null
+                            onDeleteCall?.invoke(entry)
+                        },
+                    ) { Text("Delete", color = Color(0xFFD32F2F)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+                },
             )
         }
     }

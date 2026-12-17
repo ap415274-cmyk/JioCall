@@ -70,6 +70,8 @@ data class RecentsItemUi(
     val hasRecording: Boolean,
     val searchKeyLower: String,
     val hasMissed: Boolean = entry.missed,
+    /** True only when the newest call in this group was missed (used for row color/icon). */
+    val latestMissed: Boolean = entry.missed,
     val recordingPath: String? = entry.recordingPath,
 )
 
@@ -98,7 +100,7 @@ internal object UiIndexBuilder {
         if (number.isBlank()) return null
         val normalized = PhoneUtils.normalizeForDialing(number).ifEmpty { number }
         val digits = normalized.filter(Char::isDigit)
-        return if (digits.length >= 7) digits else null
+        return if (digits.length in 10..15) digits else null
     }
 
     private fun buildHistoryBuckets(calls: List<CallLogEntry>): Map<String, MutableList<CallLogEntry>> {
@@ -198,6 +200,7 @@ internal object UiIndexBuilder {
                 hasRecording = hasRec,
                 searchKeyLower = "${displayName.lowercase()}|${entry.number.lowercase()}|${formatted.lowercase()}",
                 hasMissed = hasMissed,
+                latestMissed = entry.missed,
                 recordingPath = latestRecordingPath,
             )
         }

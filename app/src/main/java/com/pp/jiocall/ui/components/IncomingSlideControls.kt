@@ -189,10 +189,14 @@ private fun SlideActionHandle(
             .semantics(mergeDescendants = true) {
                 contentDescription = label
                 onClick(label = label) {
-                    // Incoming actions are swipe-first: a plain tap on the handle is
-                    // intentionally ignored so the label matches the behavior. Only a
-                    // deliberate drag past the trigger threshold executes answer/decline.
-                    return@onClick false
+                    // Accessibility services (TalkBack, Switch Access) cannot swipe, so a
+                    // semantic click performs the action directly. Normal finger taps never
+                    // reach this block, so pocket taps still cannot answer or decline.
+                    if (!isTriggered) {
+                        isTriggered = true
+                        currentOnTrigger()
+                    }
+                    true
                 }
             },
         horizontalAlignment = Alignment.CenterHorizontally,

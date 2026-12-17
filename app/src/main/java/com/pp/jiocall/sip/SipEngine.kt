@@ -89,7 +89,7 @@ class SipEngine(private val context: Context, private val store: Store) {
 
     var onCredentialRefresh: (suspend (accountId: Long, force: Boolean) -> Unit)? = null
     var contactsProvider: () -> List<ContactItem> = { store.loadContacts() }
-    var onCallLogged: (() -> Unit)? = null
+    var onCallLogged: ((CallLogEntry) -> Unit)? = null
 
     val statuses = MutableStateFlow<Map<Long, AccountStatus>>(emptyMap())
     val call = MutableStateFlow<CallSnapshot?>(null)
@@ -503,6 +503,15 @@ class SipEngine(private val context: Context, private val store: Store) {
 
     fun onNetworkChanged() {
         forEachAgent { it.onNetworkChanged() }
+    }
+
+    /** Recycles shared native PJSIP transports when idle so stale TLS/TCP sockets
+     *  after router errors (e.g. 502) do not persist across credential renewals. */
+    fun recycleIdleTransports() {
+        val idle = synchronized(lock) { active == null && secondary == null }
+        if (idle) {
+            PjsipRuntime.handleNetworkChanged(force = true)
+        }
     }
 
     private fun forEachAgent(action: suspend (SipAccount) -> Unit) {
@@ -930,19 +939,20 @@ class SipEngine(private val context: Context, private val store: Store) {
         val name = call.remoteName.ifEmpty {
             com.pp.jiocall.data.PhoneUtils.resolveName(call.remoteNumber, contactsProvider()).orEmpty()
         }
-        store.addCall(
-            CallLogEntry(
-                number = call.remoteNumber,
-                name = name,
-                accountTitle = call.accountTitle,
-                outgoing = call.outgoing,
-                missed = !call.outgoing && call.startedAt == 0L && !call.declinedByUser && call.error != "Declined",
-                startedAt = if (call.startedAt > 0) call.startedAt else System.currentTimeMillis(),
-                durationSeconds = duration,
-                recordingPath = call.recordingPath,
-            ),
+        val missed = !call.outgoing && call.startedAt == 0L && !call.declinedByUser && call.error != "Declined"
+        val entry = CallLogEntry(
+            number = call.remoteNumber,
+            name = name,
+            accountTitle = call.accountTitle,
+            outgoing = call.outgoing,
+            missed = missed,
+            unread = missed,
+            startedAt = if (call.startedAt > 0) call.startedAt else System.currentTimeMillis(),
+            durationSeconds = duration,
+            recordingPath = call.recordingPath,
         )
-        runCatching { onCallLogged?.invoke() }
+        store.addCall(entry)
+        runCatching { onCallLogged?.invoke(entry) }
     }
 
     private fun playRingtone() {

@@ -1,5 +1,6 @@
 package com.pp.jiocall.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,12 +21,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,13 +74,26 @@ fun VideoCallScreen(
     onSpeaker: () -> Unit,
     onHangup: () -> Unit,
     onMinimize: (() -> Unit)? = null,
+    onHold: () -> Unit = {},
+    onRecord: () -> Unit = {},
+    onDtmf: (Char) -> Unit = {},
+    secondaryCall: CallSnapshot? = null,
+    onAnswerWaiting: () -> Unit = {},
+    onDeclineWaiting: () -> Unit = {},
+    onSwapCalls: () -> Unit = {},
 ) {
     val media = call.videoTarget ?: call.videoMedia
     val haptic = LocalHapticFeedback.current
     var seconds by remember(call.callId) { mutableLongStateOf(0L) }
+    var showKeypad by rememberSaveable(call.callId) { mutableStateOf(false) }
+    var dtmfDigits by rememberSaveable(call.callId) { mutableStateOf("") }
 
-    LaunchedEffect(call.callId, call.startedAt) {
-        while (true) {
+    BackHandler(enabled = showKeypad) { showKeypad = false }
+
+    LaunchedEffect(call.callId, call.startedAt, call.state) {
+        while (call.state == CallState.ACTIVE || call.state == CallState.HELD ||
+            call.state == CallState.RINGING || call.state == CallState.DIALING
+        ) {
             seconds = if (call.startedAt > 0) {
                 ((System.currentTimeMillis() - call.startedAt) / 1000L).coerceAtLeast(0L)
             } else {
@@ -244,10 +261,24 @@ fun VideoCallScreen(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = preConnectStatus ?: if (call.onHold) "On hold" else elapsedLabel(seconds),
-                    color = Color(0xFFE2E8F0),
+                    text = preConnectStatus ?: when {
+                        call.onHold -> if (call.recording) "On hold • REC" else "On hold"
+                        call.recording -> "${elapsedLabel(seconds)} • REC"
+                        else -> elapsedLabel(seconds)
+                    },
+                    color = if (call.recording && !call.onHold) Color(0xFFFF8A80) else Color(0xFFE2E8F0),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
+                )
+            }
+
+            if (secondaryCall != null) {
+                Spacer(Modifier.height(12.dp))
+                SecondaryCallBanner(
+                    other = secondaryCall,
+                    onAnswerWaiting = onAnswerWaiting,
+                    onDeclineWaiting = onDeclineWaiting,
+                    onSwapCalls = onSwapCalls,
                 )
             }
 
@@ -280,7 +311,39 @@ fun VideoCallScreen(
                 )
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                VideoControl(
+                    icon = painterResource(if (call.onHold) R.drawable.ic_play_arrow else R.drawable.ic_pause),
+                    label = if (call.onHold) "Unhold" else "Hold",
+                    active = call.onHold,
+                    onClick = onHold,
+                    size = 50.dp,
+                )
+                Spacer(Modifier.width(18.dp))
+                VideoControl(
+                    icon = painterResource(R.drawable.ic_record),
+                    label = if (call.recording) "Recording" else "Record",
+                    active = call.recording,
+                    onClick = onRecord,
+                    size = 50.dp,
+                )
+                Spacer(Modifier.width(18.dp))
+                VideoControl(
+                    icon = painterResource(R.drawable.ic_dialpad),
+                    label = "Keypad",
+                    active = showKeypad,
+                    onClick = { showKeypad = !showKeypad },
+                    size = 50.dp,
+                )
+            }
+
+            Spacer(Modifier.height(16.dp))
 
             Box(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 18.dp),
@@ -334,8 +397,157 @@ fun VideoCallScreen(
                 )
             }
         }
+
+        if (showKeypad) {
+            Surface(
+                color = Color(0xF2091020),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(3f)
+                    .clickable(indication = null, interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }) {},
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 24.dp, vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x1CFFFFFF))
+                                .border(1.dp, Color(0x2EFFFFFF), CircleShape)
+                                .clickable { showKeypad = false },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_keyboard_arrow_down),
+                                contentDescription = "Hide keypad",
+                                tint = Color.White,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                        Text(
+                            text = "Keypad",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White,
+                        )
+                        if (dtmfDigits.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        dtmfDigits = dtmfDigits.dropLast(1)
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_backspace),
+                                    contentDescription = "Delete last digit",
+                                    tint = Color(0xFF9AA0A6),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        } else {
+                            Spacer(Modifier.size(42.dp))
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    Text(
+                        text = dtmfDigits.ifEmpty { "Touch digits for IVR" },
+                        fontSize = if (dtmfDigits.isEmpty()) 16.sp else 30.sp,
+                        fontWeight = if (dtmfDigits.isEmpty()) FontWeight.Normal else FontWeight.Bold,
+                        color = if (dtmfDigits.isEmpty()) Color(0xFF5F6368) else Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    Spacer(Modifier.height(16.dp))
+
+                    VideoDialpadKeys.forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            row.forEach { (digit, letters) ->
+                                Box(
+                                    modifier = Modifier
+                                        .padding(vertical = 6.dp)
+                                        .size(width = 86.dp, height = 60.dp)
+                                        .clip(RoundedCornerShape(30.dp))
+                                        .background(Color(0x18FFFFFF))
+                                        .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(30.dp))
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            dtmfDigits += digit
+                                            onDtmf(digit)
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(
+                                            text = digit.toString(),
+                                            fontSize = 24.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color.White,
+                                        )
+                                        if (letters.isNotEmpty()) {
+                                            Text(
+                                                text = letters,
+                                                fontSize = 10.sp,
+                                                color = Color(0xFF9AA0A6),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.weight(1f))
+
+                    Box(
+                        modifier = Modifier
+                            .padding(bottom = 20.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color(0x1CFFFFFF))
+                            .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(24.dp))
+                            .clickable { showKeypad = false }
+                            .padding(horizontal = 24.dp, vertical = 12.dp),
+                    ) {
+                        Text(
+                            text = "Hide keypad",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF8AB4F8),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
+
+private val VideoDialpadKeys = listOf(
+    listOf('1' to "", '2' to "ABC", '3' to "DEF"),
+    listOf('4' to "GHI", '5' to "JKL", '6' to "MNO"),
+    listOf('7' to "PQRS", '8' to "TUV", '9' to "WXYZ"),
+    listOf('*' to "", '0' to "+", '#' to ""),
+)
 
 @Composable
 private fun VideoUpgradePromptBanner(

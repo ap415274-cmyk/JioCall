@@ -217,8 +217,12 @@ internal object PjsipRuntime {
             epConfig.uaConfig.userAgent = "JUICEJFV-1.3.32"
 
             epConfig.medConfig.apply {
-                sndAutoCloseTime = 1
-                ecTailLen = 0L // Hardware AEC via Android AudioManager MODE_IN_COMMUNICATION
+                sndAutoCloseTime = 5
+                // Use Android HAL hardware AEC via VOICE_COMMUNICATION + MODE_IN_COMMUNICATION;
+                // PJSIP's software EC adds a WSOLA delay buffer on android_jni_dev that causes
+                // continuous sample reductions and underflows between independent JNI threads.
+                ecTailLen = 0L
+                ecOptions = 0L
                 clockRate = 16_000L
                 sndClockRate = 16_000L
                 channelCount = 1L
@@ -226,10 +230,11 @@ internal object PjsipRuntime {
                 sndUseSwClock = false
                 sndPlayLatency = 100L
                 sndRecLatency = 100L
-                jbInit = 20
-                jbMinPre = 10
-                jbMaxPre = 50
-                jbMax = 150
+                // Leave jitter buffer adaptive (-1) so Wi-Fi jitter bursts do not chop speech.
+                jbInit = -1
+                jbMinPre = -1
+                jbMaxPre = -1
+                jbMax = -1
             }
 
             context?.let { ctx ->
@@ -296,10 +301,10 @@ internal object PjsipRuntime {
         transportDownSinceMs = 0L
     }
 
-    fun handleNetworkChanged() {
+    fun handleNetworkChanged(force: Boolean = false) {
         val now = System.currentTimeMillis()
         synchronized(lock) {
-            if (!initialized || now - startedAtMs < 1_500L || now - lastIpChangeMs < 1_500L) {
+            if (!initialized || (!force && (now - startedAtMs < 1_500L || now - lastIpChangeMs < 1_500L))) {
                 return
             }
             lastIpChangeMs = now
@@ -307,7 +312,7 @@ internal object PjsipRuntime {
         withEndpoint { ep ->
             val prm = IpChangeParam().apply { restartListener = true }
             ep.handleIpChange(prm)
-            Log.i(TAG, "Notified PJSIP of network/IP change")
+            Log.i(TAG, if (force) "Recycled PJSIP transports" else "Notified PJSIP of network/IP change")
         }
     }
 
@@ -602,15 +607,20 @@ internal class PjsipAccountSession(
     /** True once `create()` returned, i.e. the account's pjsua id is valid. */
     @Volatile private var accountReady = false
     @Volatile private var activeAccountKey: String = ""
-    @Volatile private var credRefreshAttempted = false
+    @Volatile private var lastCredRefreshRequestAtMs = 0L
     @Volatile private var pendingReconnectAfterCall = false
+    /** Key of an account build that start() queued and has not finished yet.
+     *  It stops two quick start() calls from tearing down the in-flight
+     *  account and sending two REGISTERs at once. */
+    private var pendingBuildKey: String = ""
     private var keepAliveJob: Job? = null
 
     private val calls = ConcurrentHashMap<String, PjCallHandle>()
     private val deviceName: String by lazy { JioClient(context).hostname() }
     private val instanceId: String by lazy { JioRouter.instanceId(deviceName) }
 
-    fun start() {
+    @Synchronized
+    fun start(forceRecreate: Boolean = false) {
         val current = account
         if (!current.isUsable()) {
             publishReg(RegState.FAILED, "Enter a username and a server", 0)
@@ -626,15 +636,49 @@ internal class PjsipAccountSession(
             return
         }
 
+        val key = buildAccountKey(current)
+        if (!forceRecreate &&
+            pjAccount != null &&
+            activeAccountKey == key &&
+            (registrationState == RegState.REGISTERED || registrationState == RegState.REGISTERING)
+        ) {
+            // Already registered or a registration attempt is in flight. Do not
+            // set REGISTERING before createOrReplaceAccount() or a restart from
+            // FAILED/UNREGISTERED would look like an in-flight registration and
+            // be skipped forever.
+            if (registrationState == RegState.REGISTERED) {
+                scope.launch { probeRegistration() }
+            }
+            return
+        }
+        if (forceRecreate && pjAccount != null && activeAccountKey == key && registrationState == RegState.REGISTERED) {
+            scope.launch { probeRegistration() }
+            return
+        }
+        if (synchronized(lock) { pendingBuildKey } == key) {
+            // The same account build is already queued; wait for it.
+            return
+        }
+
         val ep = PjsipRuntime.ensureInitialized(settings().codecs(), context)
         if (ep == null) {
             publishReg(RegState.FAILED, "PJSIP engine failed to load", 500)
             return
         }
 
+        synchronized(lock) { pendingBuildKey = key }
         publishReg(RegState.REGISTERING, null, 0)
         scope.launch {
-            createOrReplaceAccount(current)
+            try {
+                createOrReplaceAccount(current, forceRecreate)
+            } catch (t: Throwable) {
+                Log.e("JioCall", "PJSIP account setup failed: ${t.message}", t)
+                publishReg(RegState.FAILED, t.message ?: "SIP registration failed", 500)
+            } finally {
+                synchronized(lock) {
+                    if (pendingBuildKey == key) pendingBuildKey = ""
+                }
+            }
         }
         if (keepAliveJob?.isActive != true) {
             keepAliveJob = scope.launch {
@@ -662,6 +706,7 @@ internal class PjsipAccountSession(
         }
     }
 
+    @Synchronized
     fun updateAccount(updated: Account) {
         val old = account
         account = updated
@@ -677,13 +722,17 @@ internal class PjsipAccountSession(
             old.password != updated.password ||
             old.authId != updated.authId
 
-        if (hasLiveCall() && pjAccount != null && endpointChanged) {
-            pendingReconnectAfterCall = true
+        // New credentials (even the same ones after a renewal) start a fresh
+        // failure cycle, so a later 401/403/407/502 can request a refresh again.
+        lastCredRefreshRequestAtMs = 0L
+        if (hasLiveCall() && pjAccount != null) {
+            if (endpointChanged || authChanged) {
+                pendingReconnectAfterCall = true
+            }
             return
         }
-        if (pjAccount == null || endpointChanged || authChanged || registrationState == RegState.FAILED || registrationState == RegState.UNREGISTERED) {
-            credRefreshAttempted = false
-            start()
+        if (pjAccount == null || endpointChanged || authChanged || registrationState != RegState.REGISTERED) {
+            start(forceRecreate = true)
         } else {
             scope.launch { probeRegistration() }
         }
@@ -691,7 +740,7 @@ internal class PjsipAccountSession(
 
     fun onNetworkChanged() {
         PjsipRuntime.handleNetworkChanged()
-        ensureHealthyRegistration(forceProbe = true, allowOnActiveCall = true)
+        ensureHealthyRegistration(forceProbe = true, allowOnActiveCall = false)
     }
 
     fun ensureHealthyRegistration(forceProbe: Boolean = false, allowOnActiveCall: Boolean = false) {
@@ -699,9 +748,30 @@ internal class PjsipAccountSession(
         if (!current.enabled || !current.isUsable()) return
         if (!allowOnActiveCall && hasLiveCall()) return
         if (pjAccount == null || registrationState == RegState.FAILED || registrationState == RegState.UNREGISTERED) {
-            start()
+            start(forceRecreate = true)
         } else if (forceProbe) {
-            scope.launch { probeRegistration() }
+            scope.launch { verifyLiveRegistration() }
+        }
+    }
+
+    /**
+     * Checks pjsua's own view of the registration instead of blindly sending a
+     * REGISTER every minute. Jio's IMS keeps one contact per line, so a forced
+     * REGISTER while registered displaces the router's own registration and
+     * causes a 502 / ping-pong. Only probe when pjsua reports no live binding.
+     */
+    private fun verifyLiveRegistration() {
+        val acc = pjAccount ?: return
+        if (!accountReady || pjAccount !== acc) return
+        if (registrationState != RegState.REGISTERED) return
+        val info = PjsipRuntime.withEndpoint { runCatching { acc.getInfo() }.getOrNull() } ?: return
+        if (!info.regIsConfigured) return
+        if (!info.regIsActive || info.regStatus >= 300) {
+            Log.i(
+                "JioCall",
+                "PJSIP registration is not live (status=${info.regStatus}, active=${info.regIsActive}); refreshing",
+            )
+            probeRegistration()
         }
     }
 
@@ -720,6 +790,7 @@ internal class PjsipAccountSession(
     }
 
     fun stop(unregister: Boolean = true) {
+        synchronized(lock) { pendingBuildKey = "" }
         keepAliveJob?.cancel()
         keepAliveJob = null
         calls.values.toList().forEach { handle ->
@@ -1045,12 +1116,19 @@ internal class PjsipAccountSession(
         return existing
     }
 
-    private fun createOrReplaceAccount(cfgAccount: Account) {
+    private fun createOrReplaceAccount(cfgAccount: Account, forceRecreate: Boolean = false) {
         PjsipRuntime.withEndpoint {
             synchronized(accountCreateLock) {
                 val key = buildAccountKey(cfgAccount)
+                // Skip a stale build (stop() or a newer start() replaced it).
+                if (synchronized(lock) { pendingBuildKey } != key) {
+                    return@withEndpoint
+                }
+                // Only a truly healthy REGISTERED binding lets a rebuild be
+                // skipped. REGISTERING is set by start() just before this runs,
+                // so treating it as in-flight would skip every restart.
                 if (pjAccount != null && activeAccountKey == key &&
-                    (registrationState == RegState.REGISTERED || registrationState == RegState.REGISTERING)
+                    registrationState == RegState.REGISTERED
                 ) {
                     return@withEndpoint
                 }
@@ -1080,6 +1158,12 @@ internal class PjsipAccountSession(
                     accCfg.regConfig.registrarUri = "sip:$regHost$trSuffix"
                     accCfg.regConfig.timeoutSec = cfgAccount.registerRefresh.coerceIn(60, 3_600).toLong()
                     accCfg.regConfig.registerOnAdd = true
+                    // Retry a failed REGISTER quickly (502 / stale router session)
+                    // instead of pjsua's default 5 minutes.
+                    accCfg.regConfig.retryIntervalSec = 15L
+                    accCfg.regConfig.firstRetryIntervalSec = 5L
+                    accCfg.regConfig.randomRetryIntervalSec = 3L
+                    accCfg.regConfig.delayBeforeRefreshSec = 30L
                 } else {
                     accCfg.regConfig.registerOnAdd = false
                 }
@@ -1137,7 +1221,10 @@ internal class PjsipAccountSession(
                 accCfg.natConfig.sipOutboundUse = 1
                 accCfg.natConfig.sipOutboundInstanceId = "<$instanceId>"
                 accCfg.natConfig.udpKaIntervalSec = cfgAccount.keepAlive.coerceIn(0, 300).toLong()
-                accCfg.natConfig.sdpNatRewriteUse = 1
+                // Match RusTone (`allow_rewrite = false`): avoid unsolicited mid-call Contact/Via/SDP rewrites on Jio ONT.
+                accCfg.natConfig.viaRewriteUse = 0
+                accCfg.natConfig.contactRewriteUse = 0
+                accCfg.natConfig.sdpNatRewriteUse = 0
                 accCfg.natConfig.mediaStunUse = 0
                 accCfg.natConfig.sipStunUse = 0
 
@@ -1230,24 +1317,60 @@ internal class PjsipAccountSession(
         }
 
         override fun onRegState(prm: OnRegStateParam?) {
+            if (pjAccount !== this) return
             val code = prm?.code ?: 0
+            val status = prm?.status ?: 0
+            val expiration = prm?.expiration ?: 0L
             val reason = prm?.reason
-            Log.i("JioCall", "PJSIP onRegState for ${account.title()}: code=$code reason=$reason")
+            Log.i("JioCall", "PJSIP onRegState for ${account.title()}: code=$code status=$status expiration=$expiration reason=$reason")
             when {
-                code in 200..299 -> {
-                    credRefreshAttempted = false
+                // As RusTone's reg_state(): a live binding needs a 2xx answer,
+                // PJ_SUCCESS and a non-zero expiry. A 200 with no expiry is an
+                // unregistration, not a registered contact.
+                code in 200..299 && status == 0 && expiration > 0L -> {
+                    lastCredRefreshRequestAtMs = 0L
                     PjsipRuntime.clearTransportDown()
                     publishReg(RegState.REGISTERED, null, code)
                 }
-                code in 400..499 && (code == 401 || code == 403 || code == 407) &&
-                    account.provisioning != null && !credRefreshAttempted -> {
-                    credRefreshAttempted = true
-                    publishReg(RegState.REGISTERING, "Refreshing router credentials…", code)
-                    scope.launch {
-                        runCatching { onCredentialRefreshRequested?.invoke(account.id, true) }
+                code in 200..299 && status == 0 -> {
+                    publishReg(RegState.UNREGISTERED, null, code)
+                }
+                code in 200..299 -> {
+                    publishReg(RegState.FAILED, "Registration failed (error $status)", code)
+                }
+                code >= 300 && account.provisioning != null &&
+                    (code == 401 || code == 403 || code == 407 || code == 502 || code == 503 || code == 504) -> {
+                    val nowMs = System.currentTimeMillis()
+                    val allowRefresh = nowMs - lastCredRefreshRequestAtMs >= 20_000L
+                    val text = if (reason.isNullOrBlank()) {
+                        "Registration failed (SIP $code)"
+                    } else {
+                        "Registration failed ($code $reason)"
+                    }
+                    // Keep the FAILED state so the periodic refresh and
+                    // ensureHealthyRegistration() can act; a REGISTERING state
+                    // would hide the failure from them.
+                    publishReg(RegState.FAILED, text, code)
+                    if (allowRefresh) {
+                        lastCredRefreshRequestAtMs = nowMs
+                        val forceRefresh = code == 401 || code == 403 || code == 407
+                        scope.launch {
+                            runCatching { onCredentialRefreshRequested?.invoke(account.id, forceRefresh) }
+                        }
                     }
                 }
-                code >= 300 -> publishReg(RegState.FAILED, reason ?: "SIP $code", code)
+                code >= 300 -> publishReg(
+                    RegState.FAILED,
+                    reason?.takeIf { it.isNotBlank() } ?: "SIP $code",
+                    code,
+                )
+                // A local failure before any SIP answer (for example the proxy
+                // name did not resolve) arrives as code 0 with a PJ error status.
+                code == 0 && status != 0 -> publishReg(
+                    RegState.FAILED,
+                    "Registration failed (error $status)",
+                    0,
+                )
                 else -> publishReg(RegState.REGISTERING, null, code)
             }
         }
@@ -1819,7 +1942,10 @@ internal class PjsipAccountSession(
                 audioController = it
                 it.acquireSession(currentSpeaker)
             }
-            ctrl.setSpeaker(currentSpeaker)
+            if (ctrl.ensureMicReady(currentSpeaker)) {
+                Log.i("JioCall", "connectMedia ${sipCall.remoteNumber}: mic recovery flagged during media attach")
+                mediaConnected = false
+            }
 
             val adm = ep.audDevManager()
             val capDev = runCatching { adm.captureDevMedia }.getOrNull()
@@ -1847,7 +1973,6 @@ internal class PjsipAccountSession(
                 }
             }
             runCatching { adm.outputVolume = 100L }
-            runCatching { adm.inputVolume = 100L }
             applyVolumeLevels(callAud, capDev)
             mediaConnected = true
             return true
@@ -1885,6 +2010,7 @@ internal class PjsipAccountSession(
             micTransmitting = false
             mediaConnected = false
             runCatching { adm.setNoDev() }
+            runCatching { adm.setSndDevMode(org.pjsip.pjsua2.pjsua_snd_dev_mode.PJSUA_SND_DEV_NO_IMMEDIATE_OPEN.toLong()) }
             runCatching { adm.setCaptureDev(targetCap) }
             runCatching { adm.setPlaybackDev(targetPlay) }
             runCatching { adm.setSndDevMode(0L) }
@@ -1983,25 +2109,41 @@ internal class PjsipAccountSession(
                             micTransmitting = false
                         }
                     }
-                    runCatching { adm.inputVolume = 100L }
                     applyVolumeLevels(callAud, capDev)
                 }
             }
         }
 
         fun setSpeakerRoute(speaker: Boolean) {
-            audioController?.setSpeaker(speaker)
+            val ctrl = synchronized(this) {
+                if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return
+                audioController ?: createAudioController().also {
+                    audioController = it
+                    it.acquireSession(speaker)
+                }
+            }
+            ctrl.setSpeaker(speaker)
             PjsipRuntime.withEndpoint { ep ->
-                val callAud = findCallAudioMedia() ?: return@withEndpoint
-                val capDev = runCatching { ep.audDevManager().captureDevMedia }.getOrNull()
-                applyVolumeLevels(callAud, capDev)
+                synchronized(this) {
+                    if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED || sipCall.onHold) {
+                        return@withEndpoint
+                    }
+                    val adm = ep.audDevManager()
+                    if (!sipCall.muted && (!adm.sndIsActive() || !mediaConnected || !micTransmitting)) {
+                        reopenSoundDeviceLocked(ep)
+                    } else {
+                        applyMuteAndSpeaker()
+                    }
+                }
             }
         }
 
         private fun applyVolumeLevels(callAud: AudioMedia, capDev: AudioMedia?) {
-            runCatching { capDev?.adjustTxLevel(1.5f) }
-            runCatching { callAud.adjustTxLevel(if (currentSpeaker) 1.5f else 1.1f) }
-            runCatching { callAud.adjustRxLevel(1.4f) }
+            // Keep unity (1.0f) gain across capture and call bridge: stacking >1.0x multipliers
+            // clips PCM peaks into harsh distortion/jitter and amplifies speakerphone echo.
+            runCatching { capDev?.adjustTxLevel(1.0f) }
+            runCatching { callAud.adjustTxLevel(1.0f) }
+            runCatching { callAud.adjustRxLevel(1.0f) }
         }
 
         @Synchronized
@@ -2152,22 +2294,27 @@ internal class PjsipAccountSession(
                     delay(2_000L)
                     if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) break
                     val nowMs = System.currentTimeMillis()
-                    val dropAt = PjsipRuntime.lastTransportDropAtMs
+                    val dropAt = PjsipRuntime.transportDownSinceMs
                     val droppedHere =
-                        if (dropAt > 0L && transportMatches(PjsipRuntime.lastTransportDropType)) dropAt else 0L
-                    if (droppedHere > 0L && !dropLogged) {
+                        if (dropAt > 0L && transportMatches(PjsipRuntime.transportDownType)) dropAt else 0L
+                    if (droppedHere == 0L) {
+                        dropLogged = false
+                    } else if (!dropLogged) {
                         dropLogged = true
-                        Log.w("JioCall", "PJSIP transport dropped during ${sipCall.remoteNumber}; watching RTP")
+                        Log.w("JioCall", "PJSIP transport down during ${sipCall.remoteNumber}; watching RTP")
                     }
                     val probe = probeAudioProgress()
+                    val vidProbe = probeVideoProgress()
+                    val totalRx = (probe?.second ?: 0L) + (vidProbe?.first ?: 0L)
+                    val mediaActive = (probe?.first == true) || (vidProbe != null)
                     val dead = detector.observe(
                         nowMs = nowMs,
                         callActive = sipCall.state == CallState.ACTIVE,
                         onHold = sipCall.onHold,
-                        audioActive = probe?.first == true,
+                        audioActive = mediaActive,
                         transportDropAtMs = droppedHere,
                         callStartedAtMs = sipCall.startedAt,
-                        rxPackets = probe?.second ?: 0L,
+                        rxPackets = totalRx,
                     )
                     if (dead) {
                         Log.w(
@@ -2197,6 +2344,17 @@ internal class PjsipAccountSession(
                             PjsipRuntime.withEndpoint { ep ->
                                 ensureAudioControllerReady()
                                 reopenSoundDeviceLocked(ep)
+                            }
+                        }
+                    } else if (sipCall.state == CallState.ACTIVE && !sipCall.onHold && !sipCall.muted && probe?.first == true) {
+                        val micNeedsRecovery = !micTransmitting || audioController?.needsMicRecovery() == true
+                        if (micNeedsRecovery) {
+                            Log.w(
+                                "JioCall",
+                                "PJSIP mic capture needs recovery (micTx=$micTransmitting) on ${sipCall.remoteNumber}",
+                            )
+                            scope.launch {
+                                recoverMicAfterExternalInterruption(forceReopen = audioController?.needsMicRecovery() == true)
                             }
                         }
                     }

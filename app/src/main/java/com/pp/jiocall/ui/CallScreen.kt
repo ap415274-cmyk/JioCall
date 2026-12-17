@@ -4,9 +4,15 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColor
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
@@ -16,6 +22,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -56,11 +63,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
@@ -74,8 +83,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pp.jiocall.R
+import com.pp.jiocall.data.GooglePhoneColors
 import com.pp.jiocall.data.PhoneUtils
 import com.pp.jiocall.sip.CallQuality
 import com.pp.jiocall.sip.CallSnapshot
@@ -87,6 +96,9 @@ import com.pp.jiocall.ui.components.OneUiIncomingAvatarHalo
 import com.pp.jiocall.ui.components.RemoteVideoSurface
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private val DialpadKeys = listOf(
     listOf('1' to "", '2' to "ABC", '3' to "DEF"),
@@ -173,26 +185,59 @@ fun CallScreen(
             onDismissVideoUpgrade = onDismissVideoUpgrade,
             onMute = onMute,
             onSpeaker = onSpeaker,
+            onHold = onHold,
+            onRecord = onRecord,
+            onDtmf = onDtmf,
             onHangup = onHangup,
             onMinimize = onMinimize,
+            secondaryCall = secondaryCall,
+            onAnswerWaiting = onAnswerWaiting,
+            onDeclineWaiting = onDeclineWaiting,
+            onSwapCalls = onSwapCalls,
         )
         return
     }
 
-    val topGlowColor = when {
-        isIncomingRinging -> Color(0x3234A853)
-        call.state == CallState.HELD -> Color(0x34FFB74D)
-        call.state == CallState.FAILED -> Color(0x36E53935)
-        call.state == CallState.ENDED -> Color(0x2664748B)
-        else -> Color(0x483B82F6)
-    }
-    val bottomGlowColor = when {
-        isIncomingRinging -> Color(0x181B5E20)
-        call.state == CallState.HELD -> Color(0x24FB923C)
-        call.state == CallState.FAILED -> Color(0x22DC2626)
-        call.state == CallState.ENDED -> Color(0x18475569)
-        else -> Color(0x346366F1)
-    }
+    val callerSeedColor = remember(callerDisplayName) { GooglePhoneColors.getAvatarColor(callerDisplayName) }
+    val dynamicTheme = rememberDynamicCallTheme(
+        callerAccent = callerSeedColor,
+        callState = call.state,
+        incomingRinging = isIncomingRinging,
+        recording = call.recording,
+        speakerOn = speakerOn,
+    )
+
+    val backdropTransition = rememberInfiniteTransition(label = "callDynamicBackdrop")
+    val driftPrimary by backdropTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 15_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "auroraPrimary",
+    )
+    val driftSecondary by backdropTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 21_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "auroraSecondary",
+    )
+    val heroPulse by backdropTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isIncomingRinging || !call.answered) 1900 else 3200,
+                easing = FastOutSlowInEasing,
+            ),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "heroPulse",
+    )
 
     val backdropInteraction = remember { MutableInteractionSource() }
     Box(
@@ -202,42 +247,69 @@ fun CallScreen(
                 focusManager.clearFocus(force = true)
                 keyboardController?.hide()
             }
-            .drawWithCache {
-                val baseBrush = if (isIncomingRinging) {
-                    // Incoming calls lean green so the screen reads as "ringing" at a glance
-                    // instead of the same blue as an active call.
+            .drawBehind {
+                // Deep caller-adaptive vertical canvas + living slowly drifting aurora mesh orbs.
+                drawRect(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFF13241C),
-                            Color(0xFF0C1712),
-                            Color(0xFF070D0A),
+                            dynamicTheme.bgTop,
+                            dynamicTheme.bgMid,
+                            dynamicTheme.bgBottom,
                         ),
-                    )
-                } else {
+                    ),
+                )
+                val w = size.width
+                val h = size.height
+                val maxDim = size.maxDimension
+
+                val orb1Center = Offset(
+                    x = w * (0.52f + 0.16f * sin(driftPrimary)),
+                    y = h * (0.22f + 0.08f * cos(driftPrimary)),
+                )
+                drawRect(
+                    Brush.radialGradient(
+                        colors = listOf(dynamicTheme.orbPrimary, Color.Transparent),
+                        center = orb1Center,
+                        radius = maxDim * 0.72f,
+                    ),
+                )
+
+                val orb2Center = Offset(
+                    x = w * (0.24f + 0.18f * cos(driftSecondary)),
+                    y = h * (0.76f + 0.08f * sin(driftSecondary)),
+                )
+                drawRect(
+                    Brush.radialGradient(
+                        colors = listOf(dynamicTheme.orbSecondary, Color.Transparent),
+                        center = orb2Center,
+                        radius = maxDim * 0.78f,
+                    ),
+                )
+
+                val orb3Center = Offset(
+                    x = w * (0.82f + 0.12f * sin(driftPrimary + 1.9f)),
+                    y = h * (0.48f + 0.10f * cos(driftSecondary + 1.1f)),
+                )
+                drawRect(
+                    Brush.radialGradient(
+                        colors = listOf(dynamicTheme.orbAccent, Color.Transparent),
+                        center = orb3Center,
+                        radius = maxDim * 0.60f,
+                    ),
+                )
+
+                // Subtle atmospheric sheen separating the caller hero and control deck without hard seams.
+                drawRect(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFF14213D),
-                            Color(0xFF0E172E),
-                            Color(0xFF090E1C),
+                            Color.Transparent,
+                            dynamicTheme.horizonSheen,
+                            Color.Transparent,
                         ),
-                    )
-                }
-                // Full-bleed unclipped radial glows avoid hard mid-screen horizontal seams.
-                val upperOrb = Brush.radialGradient(
-                    colors = listOf(topGlowColor, Color.Transparent),
-                    center = Offset(size.width * 0.56f, size.height * 0.24f),
-                    radius = size.maxDimension * 0.68f,
+                        startY = h * 0.35f,
+                        endY = h * 0.88f,
+                    ),
                 )
-                val lowerOrb = Brush.radialGradient(
-                    colors = listOf(bottomGlowColor, Color.Transparent),
-                    center = Offset(size.width * 0.28f, size.height * 0.76f),
-                    radius = size.maxDimension * 0.76f,
-                )
-                onDrawBehind {
-                    drawRect(baseBrush)
-                    drawRect(upperOrb)
-                    drawRect(lowerOrb)
-                }
             },
     ) {
         // --- 1. Main In-Call Content ---
@@ -285,24 +357,29 @@ fun CallScreen(
                 if (call.accountTitle.isNotEmpty()) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0x1CFFFFFF))
-                            .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(16.dp))
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color(0x1EFFFFFF))
+                            .border(1.dp, lerp(Color(0x32FFFFFF), dynamicTheme.accent, 0.35f), RoundedCornerShape(18.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        val dotColor = when {
+                            call.recording -> Color(0xFFEF4444)
+                            call.state == CallState.HELD -> Color(0xFFFBBF24)
+                            else -> Color(0xFF34D399)
+                        }
                         Box(
                             modifier = Modifier
-                                .size(7.dp)
+                                .size(8.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF34A853)),
+                                .background(dotColor),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = call.accountTitle,
                             style = MaterialTheme.typography.labelMedium,
-                            color = Color(0xFFE2E8F0),
-                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFFF1F5F9),
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                 } else {
@@ -312,7 +389,7 @@ fun CallScreen(
                 Spacer(Modifier.size(42.dp))
             }
 
-            // --- Live video: the far end fills the panel, our camera sits in the corner ---
+            // --- Live video (in-card preview fallback if VideoCallScreen is not active) ---
             val videoMedia = call.videoTarget ?: call.videoMedia
             if (call.videoActive && videoMedia != null) {
                 Box(
@@ -371,49 +448,80 @@ fun CallScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-            } else if (call.answered && call.state == CallState.ACTIVE) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color(0x1FFFFFFF),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onToggleCamera()
-                        },
-                ) {
-                    Text(
-                        text = "Turn on video",
-                        color = Color(0xFFE2E8F0),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
             }
 
             // Content sits lower on a ringing screen so the caller block and the answer
             // handles are not separated by a dead band of empty gradient.
             Spacer(Modifier.weight(if (isIncomingRinging) 0.56f else 0.48f))
 
-            // Contact Avatar with single GPU-composited sonar halo on incoming calls
+            // Contact Avatar with dynamic caller aura + live state breathing halo
             Box(
-                modifier = Modifier.size(if (isIncomingRinging) 160.dp else 116.dp),
+                modifier = Modifier.size(if (isIncomingRinging) 168.dp else 152.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 if (isIncomingRinging) {
                     OneUiIncomingAvatarHalo(
                         modifier = Modifier.fillMaxSize(),
                     )
+                } else if (call.state != CallState.ENDED && call.state != CallState.FAILED) {
+                    val haloTint = when {
+                        call.recording -> Color(0xFFEF4444)
+                        call.state == CallState.HELD -> Color(0xFFF59E0B)
+                        else -> dynamicTheme.accent
+                    }
+                    val isPulsingRing = !call.answered || call.recording
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val baseRadius = size.minDimension * 0.34f
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(haloTint.copy(alpha = 0.40f), Color.Transparent),
+                                center = center,
+                                radius = size.minDimension * 0.54f,
+                            ),
+                            radius = size.minDimension * 0.54f,
+                            center = center,
+                        )
+                        if (isPulsingRing) {
+                            val p1 = heroPulse
+                            val p2 = (heroPulse + 0.5f) % 1f
+                            drawCircle(
+                                color = haloTint.copy(alpha = (1f - p1) * 0.48f),
+                                radius = baseRadius + size.minDimension * 0.17f * p1,
+                                center = center,
+                                style = Stroke(width = 2.dp.toPx()),
+                            )
+                            drawCircle(
+                                color = haloTint.copy(alpha = (1f - p2) * 0.32f),
+                                radius = baseRadius + size.minDimension * 0.17f * p2,
+                                center = center,
+                                style = Stroke(width = 1.5.dp.toPx()),
+                            )
+                        } else {
+                            val breathe = 0.5f + 0.5f * sin(heroPulse * (2.0 * PI).toFloat())
+                            drawCircle(
+                                color = haloTint.copy(alpha = 0.18f + 0.16f * breathe),
+                                radius = baseRadius + (8.dp + 5.dp * breathe).toPx(),
+                                center = center,
+                                style = Stroke(width = 1.5.dp.toPx()),
+                            )
+                        }
+                    }
                 }
 
-                val avatarSize = if (isIncomingRinging) 112.dp else 102.dp
+                val avatarSize = if (isIncomingRinging) 114.dp else 108.dp
+                val ringColor = when {
+                    isIncomingRinging -> Color(0x9934D399)
+                    call.recording -> Color(0xAAEF4444)
+                    call.state == CallState.HELD -> Color(0x99FBBF24)
+                    else -> lerp(Color(0x66FFFFFF), dynamicTheme.accent, 0.55f)
+                }
                 Box(
                     modifier = Modifier
-                        .size(avatarSize)
+                        .size(avatarSize + 6.dp)
                         .clip(CircleShape)
-                        .border(2.dp, if (isIncomingRinging) Color(0x8834A853) else Color(0x45FFFFFF), CircleShape),
+                        .background(Color(0x18FFFFFF))
+                        .border(2.dp, ringColor, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     ContactAvatar(
@@ -429,8 +537,9 @@ fun CallScreen(
             // Caller Name
             Text(
                 text = callerDisplayName,
-                fontSize = if (isIncomingRinging) 31.sp else 28.sp,
+                fontSize = if (isIncomingRinging) 31.sp else 29.sp,
                 fontWeight = if (isIncomingRinging) FontWeight.Bold else FontWeight.SemiBold,
+                letterSpacing = (-0.3).sp,
                 color = Color.White,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
@@ -443,7 +552,7 @@ fun CallScreen(
                 Text(
                     text = formattedNumber,
                     fontSize = 15.sp,
-                    color = Color(0xFFB6C2D6),
+                    color = Color(0xFFCBD5E1),
                     textAlign = TextAlign.Center,
                 )
             }
@@ -454,6 +563,7 @@ fun CallScreen(
             CallStatusRow(
                 call = call,
                 isCallActive = isCallActive,
+                accentColor = dynamicTheme.accent,
                 qualityFlow = qualityFlow,
             )
 
@@ -468,6 +578,36 @@ fun CallScreen(
             }
 
             Spacer(Modifier.weight(if (isIncomingRinging) 0.44f else 0.52f))
+
+            if (isCallActive && !call.videoActive) {
+                Row(
+                    modifier = Modifier
+                        .padding(bottom = 12.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(lerp(Color(0xAA0C1220), dynamicTheme.accent, 0.10f))
+                        .border(1.dp, lerp(Color(0x2EFFFFFF), dynamicTheme.accent, 0.36f), RoundedCornerShape(22.dp))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleCamera()
+                        }
+                        .padding(horizontal = 18.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_videocam),
+                        contentDescription = null,
+                        tint = lerp(Color.White, dynamicTheme.accent, 0.40f),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "Turn on video",
+                        color = Color(0xFFF1F5F9),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
 
             // Smooth crossfade between Incoming Ringing pills and One UI / iOS Frosted Glass Panel
             AnimatedContent(
@@ -551,6 +691,7 @@ fun CallScreen(
                     CallControlsGlassPanel(
                         call = call,
                         speakerOn = speakerOn,
+                        accentColor = dynamicTheme.accent,
                         onMute = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onMute()
@@ -648,12 +789,21 @@ fun CallScreen(
         ) {
             val keypadBackdropInteraction = remember { MutableInteractionSource() }
             Surface(
-                color = Color(0xEC091020),
+                color = dynamicTheme.bgBottom.copy(alpha = 0.94f),
                 modifier = Modifier
                     .fillMaxSize()
                     .clickable(interactionSource = keypadBackdropInteraction, indication = null) {
                         focusManager.clearFocus(force = true)
                         keyboardController?.hide()
+                    }
+                    .drawBehind {
+                        drawRect(
+                            Brush.radialGradient(
+                                colors = listOf(dynamicTheme.orbPrimary.copy(alpha = 0.35f), Color.Transparent),
+                                center = Offset(size.width * 0.5f, size.height * 0.16f),
+                                radius = size.maxDimension * 0.65f,
+                            ),
+                        )
                     },
             ) {
                 Column(
@@ -825,6 +975,7 @@ fun CallScreen(
 private fun CallStatusRow(
     call: CallSnapshot,
     isCallActive: Boolean,
+    accentColor: Color,
     qualityFlow: StateFlow<CallQuality?>?,
 ) {
     var elapsedSeconds by remember(call.callId, call.startedAt) {
@@ -846,9 +997,15 @@ private fun CallStatusRow(
         if (isCallActive) {
             Box(
                 modifier = Modifier
-                    .size(8.dp)
+                    .size(9.dp)
+                    .drawBehind {
+                        drawCircle(
+                            color = Color(0x5534D399),
+                            radius = size.minDimension * 0.9f,
+                        )
+                    }
                     .clip(CircleShape)
-                    .background(Color(0xFF34A853)),
+                    .background(Color(0xFF34D399)),
             )
             Spacer(Modifier.width(8.dp))
         }
@@ -873,24 +1030,25 @@ private fun CallStatusRow(
         }
 
         val statusColor = when {
-            call.state == CallState.ACTIVE -> Color(0xFFF1F5F9)
-            call.state == CallState.HELD -> Color(0xFFFFB74D)
-            call.state == CallState.FAILED -> Color(0xFFF28B82)
-            call.state == CallState.ENDED -> Color(0xFFAAB4C4)
+            call.state == CallState.ACTIVE -> Color(0xFFF8FAFC)
+            call.state == CallState.HELD -> Color(0xFFFBBF24)
+            call.state == CallState.FAILED -> Color(0xFFFCA5A5)
+            call.state == CallState.ENDED -> Color(0xFF94A3B8)
             // Ringing incoming is green to match the halo and answer handle.
-            call.state == CallState.RINGING && !call.outgoing && !call.answering -> Color(0xFF9BE3B4)
-            else -> Color(0xFF93C5FD)
+            call.state == CallState.RINGING && !call.outgoing && !call.answering -> Color(0xFF6EE7B7)
+            else -> lerp(Color(0xFF93C5FD), accentColor, 0.40f)
         }
 
         Text(
             text = statusText,
-            fontSize = 16.sp,
-            fontWeight = if (isCallActive) FontWeight.Medium else FontWeight.Normal,
+            fontSize = 17.sp,
+            fontWeight = if (isCallActive) FontWeight.SemiBold else FontWeight.Medium,
             color = statusColor,
         )
 
         CallCodecBadge(
             isCallActive = isCallActive,
+            accentColor = accentColor,
             fallback = call.quality,
             qualityFlow = qualityFlow,
         )
@@ -898,13 +1056,14 @@ private fun CallStatusRow(
 }
 
 /**
- * Floating One UI / iOS style translucent frosted-glass control card with static cached brushes
- * so active call screens incur zero real-time blur or per-frame shader overhead.
+ * Floating One UI / Material You style translucent frosted-glass control card tinted softly
+ * by the active caller/state accent while keeping zero per-frame shader overhead.
  */
 @Composable
 private fun CallControlsGlassPanel(
     call: CallSnapshot,
     speakerOn: Boolean,
+    accentColor: Color,
     onMute: () -> Unit,
     onKeypad: () -> Unit,
     onSpeaker: () -> Unit,
@@ -913,25 +1072,25 @@ private fun CallControlsGlassPanel(
     onHangup: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val glassFill = remember {
+    val glassFill = remember(accentColor) {
         Brush.verticalGradient(
             colors = listOf(
-                Color(0x28FFFFFF),
-                Color(0x18D8E6FF),
-                Color(0x1299B6F2),
+                lerp(Color(0xB80E1525), accentColor, 0.08f),
+                Color(0xCC090D18),
+                Color(0xE005070E),
             ),
         )
     }
-    val glassBorder = remember {
+    val glassBorder = remember(accentColor) {
         Brush.verticalGradient(
             colors = listOf(
-                Color(0x48FFFFFF),
+                lerp(Color(0x34FFFFFF), accentColor, 0.22f),
+                Color(0x14FFFFFF),
                 Color(0x1CFFFFFF),
-                Color(0x2AFFFFFF),
             ),
         )
     }
-    val panelShape = remember { RoundedCornerShape(32.dp) }
+    val panelShape = remember { RoundedCornerShape(34.dp) }
 
     Box(
         modifier = modifier
@@ -1037,10 +1196,10 @@ private fun CallActionButton(
     val containerColor by transition.animateColor(
         transitionSpec = { tween(180) },
         label = "actionBg",
-    ) { isActive -> if (isActive) activeColor else Color(0x18FFFFFF) }
+    ) { isActive -> if (isActive) activeColor else Color(0x16FFFFFF) }
     val iconColor = if (active) activeContentColor else Color(0xFFF8FAFC)
-    val borderColor = if (active) activeColor else Color(0x28FFFFFF)
-    val textColor = if (active) Color.White else Color(0xFFD8E2F2)
+    val borderColor = if (active) activeColor else Color(0x24FFFFFF)
+    val textColor = if (active) Color.White else Color(0xFFE2E8F0)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1054,6 +1213,17 @@ private fun CallActionButton(
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
+                }
+                .drawBehind {
+                    if (active) {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(activeColor.copy(alpha = 0.42f), Color.Transparent),
+                                radius = size.minDimension * 0.72f,
+                            ),
+                            radius = size.minDimension * 0.72f,
+                        )
+                    }
                 }
                 .clip(CircleShape)
                 .background(containerColor)
@@ -1112,9 +1282,26 @@ private fun CallFabButton(
                 scaleX = scale
                 scaleY = scale
             }
+            .drawBehind {
+                val glowRadius = this.size.minDimension * 0.76f
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(backgroundColor.copy(alpha = 0.48f), Color.Transparent),
+                        radius = glowRadius,
+                    ),
+                    radius = glowRadius,
+                )
+            }
             .clip(CircleShape)
-            .background(backgroundColor)
-            .border(1.dp, Color(0x28FFFFFF), CircleShape)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        lerp(backgroundColor, Color.White, 0.12f),
+                        backgroundColor,
+                    ),
+                ),
+            )
+            .border(1.dp, Color(0x40FFFFFF), CircleShape)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1170,7 +1357,7 @@ private fun KeypadDialButton(
 }
 
 @Composable
-private fun SecondaryCallBanner(
+internal fun SecondaryCallBanner(
     other: CallSnapshot,
     onAnswerWaiting: () -> Unit,
     onDeclineWaiting: () -> Unit,
@@ -1274,6 +1461,7 @@ private fun SecondaryCallBanner(
 @Composable
 private fun CallCodecBadge(
     isCallActive: Boolean,
+    accentColor: Color,
     fallback: CallQuality?,
     qualityFlow: StateFlow<CallQuality?>?,
 ) {
@@ -1283,17 +1471,115 @@ private fun CallCodecBadge(
         Spacer(Modifier.width(10.dp))
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0x1CFFFFFF))
-                .border(1.dp, Color(0x30FFFFFF), RoundedCornerShape(8.dp))
-                .padding(horizontal = 8.dp, vertical = 2.dp),
+                .clip(RoundedCornerShape(10.dp))
+                .background(lerp(Color(0x990D1424), accentColor, 0.14f))
+                .border(1.dp, lerp(Color(0x2EFFFFFF), accentColor, 0.38f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 9.dp, vertical = 3.dp),
         ) {
             Text(
                 text = if (q.isHdVoice) "HD" else q.codec,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
-                color = Color(0xFF8AB4F8),
+                color = lerp(Color.White, accentColor, 0.35f),
             )
         }
     }
+}
+
+private data class DynamicCallPalette(
+    val accent: Color,
+    val bgTop: Color,
+    val bgMid: Color,
+    val bgBottom: Color,
+    val orbPrimary: Color,
+    val orbSecondary: Color,
+    val orbAccent: Color,
+    val horizonSheen: Color,
+)
+
+@Composable
+private fun rememberDynamicCallTheme(
+    callerAccent: Color,
+    callState: CallState,
+    incomingRinging: Boolean,
+    recording: Boolean,
+    speakerOn: Boolean,
+): DynamicCallPalette {
+    val targetAccent = when {
+        incomingRinging -> Color(0xFF34D399)
+        callState == CallState.HELD -> Color(0xFFFBBF24)
+        callState == CallState.FAILED -> Color(0xFFF87171)
+        callState == CallState.ENDED -> Color(0xFF94A3B8)
+        else -> lerp(callerAccent, Color(0xFF7FCFFF), 0.35f)
+    }
+    val targetBgTop = when {
+        incomingRinging -> lerp(Color(0xFF071A11), callerAccent, 0.05f)
+        callState == CallState.HELD -> Color(0xFF1A1106)
+        callState == CallState.FAILED -> Color(0xFF1C080C)
+        callState == CallState.ENDED -> Color(0xFF0B0E16)
+        else -> lerp(Color(0xFF0A1224), callerAccent, 0.09f)
+    }
+    val targetBgMid = when {
+        incomingRinging -> Color(0xFF05110B)
+        callState == CallState.HELD -> Color(0xFF100A04)
+        callState == CallState.FAILED -> Color(0xFF120508)
+        callState == CallState.ENDED -> Color(0xFF070A10)
+        else -> lerp(Color(0xFF070C18), callerAccent, 0.05f)
+    }
+    val targetBgBottom = when {
+        incomingRinging -> Color(0xFF030805)
+        callState == CallState.HELD -> Color(0xFF060402)
+        callState == CallState.FAILED -> Color(0xFF070304)
+        callState == CallState.ENDED -> Color(0xFF04060A)
+        else -> Color(0xFF04060D)
+    }
+    val targetOrbPrimary = when {
+        incomingRinging -> Color(0x2834D399)
+        callState == CallState.HELD -> Color(0x28F59E0B)
+        callState == CallState.FAILED -> Color(0x2AEF4444)
+        callState == CallState.ENDED -> Color(0x1A64748B)
+        speakerOn -> lerp(callerAccent, Color(0xFF38BDF8), 0.35f).copy(alpha = 0.20f)
+        else -> callerAccent.copy(alpha = 0.18f)
+    }
+    val targetOrbSecondary = when {
+        recording -> Color(0x24EF4444)
+        incomingRinging -> Color(0x1C10B981)
+        callState == CallState.HELD -> Color(0x1CFB923C)
+        callState == CallState.FAILED -> Color(0x1E991B1B)
+        callState == CallState.ENDED -> Color(0x12475569)
+        else -> lerp(callerAccent, Color(0xFF6366F1), 0.50f).copy(alpha = 0.15f)
+    }
+    val targetOrbAccent = when {
+        incomingRinging -> Color(0x146EE7B7)
+        callState == CallState.HELD -> Color(0x14FDE68A)
+        callState == CallState.FAILED -> Color(0x14FCA5A5)
+        callState == CallState.ENDED -> Color(0x0E64748B)
+        else -> lerp(callerAccent, Color(0xFF38BDF8), 0.45f).copy(alpha = if (speakerOn) 0.14f else 0.10f)
+    }
+    val targetSheen = when {
+        incomingRinging -> Color(0x0834D399)
+        callState == CallState.HELD -> Color(0x08F59E0B)
+        else -> targetAccent.copy(alpha = if (speakerOn) 0.05f else 0.03f)
+    }
+
+    val colorSpec = tween<Color>(durationMillis = 550, easing = FastOutSlowInEasing)
+    val accent by animateColorAsState(targetAccent, colorSpec, label = "dynAccent")
+    val bgTop by animateColorAsState(targetBgTop, colorSpec, label = "dynBgTop")
+    val bgMid by animateColorAsState(targetBgMid, colorSpec, label = "dynBgMid")
+    val bgBottom by animateColorAsState(targetBgBottom, colorSpec, label = "dynBgBottom")
+    val orbPrimary by animateColorAsState(targetOrbPrimary, colorSpec, label = "dynOrb1")
+    val orbSecondary by animateColorAsState(targetOrbSecondary, colorSpec, label = "dynOrb2")
+    val orbAccent by animateColorAsState(targetOrbAccent, colorSpec, label = "dynOrb3")
+    val horizonSheen by animateColorAsState(targetSheen, colorSpec, label = "dynSheen")
+
+    return DynamicCallPalette(
+        accent = accent,
+        bgTop = bgTop,
+        bgMid = bgMid,
+        bgBottom = bgBottom,
+        orbPrimary = orbPrimary,
+        orbSecondary = orbSecondary,
+        orbAccent = orbAccent,
+        horizonSheen = horizonSheen,
+    )
 }

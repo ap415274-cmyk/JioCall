@@ -38,12 +38,13 @@ internal class DeadCallDetector(
             lastProgressAtMs = nowMs
             return false
         }
+        if (transportDropAtMs <= 0L || transportDropAtMs < callStartedAtMs) {
+            // Transport is up (or any drop predated this call); disarm so transient flaps never linger.
+            transportDropped = false
+            lastProgressAtMs = nowMs
+            return false
+        }
         if (!transportDropped) {
-            // A drop from before this call says nothing about it.
-            if (transportDropAtMs <= 0L || transportDropAtMs < callStartedAtMs) {
-                lastProgressAtMs = nowMs
-                return false
-            }
             transportDropped = true
             // Progress is measured from the drop, so the rx count seen now is
             // the baseline and must not read as a later advance.

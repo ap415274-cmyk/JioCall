@@ -1,5 +1,7 @@
 package com.pp.jiocall.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.provider.ContactsContract
 import androidx.compose.animation.AnimatedVisibility
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -79,6 +82,8 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +107,20 @@ private val DialpadGrid = listOf(
     listOf("7" to "PQRS", "8" to "TUV", "9" to "WXYZ"),
     listOf("*" to "", "0" to "+", "#" to ""),
 )
+
+/**
+ * Extracts a clean dialable phone number or SIP URI from clipboard text, stripping
+ * surrounding whitespace, formatting punctuation, and optional `tel:` scheme.
+ */
+internal fun extractDialableFromClipboard(raw: String?): String {
+    val src = raw?.trim().orEmpty()
+    if (src.isEmpty()) return ""
+    val normalized = if (src.startsWith("tel:", ignoreCase = true)) src.substring(4) else src
+    val cleaned = PhoneUtils.cleanDialInput(normalized)
+    if (cleaned.isEmpty()) return ""
+    if (PhoneUtils.isSipUri(cleaned)) return cleaned
+    return if (cleaned.any { it.isDigit() }) cleaned else ""
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -141,6 +160,17 @@ fun DialerScreen(
     }
     var menuExpanded by remember { mutableStateOf(false) }
     var accountMenuExpanded by remember { mutableStateOf(false) }
+    var clipboardMenuExpanded by remember { mutableStateOf(false) }
+    var clipboardCandidate by remember { mutableStateOf("") }
+    val readPasteCandidate = remember(context) {
+        {
+            val cm = context.getSystemService(ClipboardManager::class.java)
+            val clipText = runCatching {
+                cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            }.getOrNull()
+            extractDialableFromClipboard(clipText)
+        }
+    }
 
     val enabledAccounts = remember(accounts) { accounts.filter { it.enabled } }
     var selectedAccountId by rememberSaveable {
@@ -402,7 +432,15 @@ fun DialerScreen(
                         .fillMaxWidth()
                         .padding(bottom = 10.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .clickable { dialpadExpanded = true },
+                        .combinedClickable(
+                            onClick = { dialpadExpanded = true },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                dialpadExpanded = true
+                                clipboardCandidate = readPasteCandidate()
+                                clipboardMenuExpanded = true
+                            },
+                        ),
                 ) {
                     Row(
                         modifier = Modifier
@@ -664,22 +702,121 @@ fun DialerScreen(
                 ) {
                     Spacer(Modifier.size(48.dp))
 
-                    Text(
-                        text = displayNumber.ifEmpty { "Enter a number" },
-                        fontSize = if (displayNumber.isEmpty()) 19.sp else numberFontSize,
-                        fontWeight = if (displayNumber.isEmpty()) FontWeight.Normal else FontWeight.Medium,
-                        color = if (displayNumber.isEmpty()) {
-                            GooglePhoneColors.textSecondary(isDark).copy(alpha = 0.6f)
-                        } else {
-                            GooglePhoneColors.textPrimary(isDark)
-                        },
-                        textAlign = TextAlign.Center,
-                        letterSpacing = if (displayNumber.isEmpty()) 0.sp else 0.5.sp,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Clip,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(16.dp))
+                            .semantics {
+                                contentDescription = if (displayNumber.isEmpty()) "Enter a number" else displayNumber
+                            }
+                            .combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = ripple(bounded = true),
+                                onClick = {
+                                    if (number.isEmpty()) {
+                                        val candidate = readPasteCandidate()
+                                        if (candidate.isNotEmpty()) {
+                                            clipboardCandidate = candidate
+                                            clipboardMenuExpanded = true
+                                        }
+                                    }
+                                },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    clipboardCandidate = readPasteCandidate()
+                                    clipboardMenuExpanded = true
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = displayNumber.ifEmpty { "Enter a number" },
+                            fontSize = if (displayNumber.isEmpty()) 19.sp else numberFontSize,
+                            fontWeight = if (displayNumber.isEmpty()) FontWeight.Normal else FontWeight.Medium,
+                            color = if (displayNumber.isEmpty()) {
+                                GooglePhoneColors.textSecondary(isDark).copy(alpha = 0.6f)
+                            } else {
+                                GooglePhoneColors.textPrimary(isDark)
+                            },
+                            textAlign = TextAlign.Center,
+                            letterSpacing = if (displayNumber.isEmpty()) 0.sp else 0.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip,
+                        )
+
+                        DropdownMenu(
+                            expanded = clipboardMenuExpanded,
+                            onDismissRequest = { clipboardMenuExpanded = false },
+                            modifier = Modifier.background(GooglePhoneColors.menuBg(isDark)),
+                        ) {
+                            val formattedCandidate = remember(clipboardCandidate) {
+                                PhoneUtils.formatAsYouType(clipboardCandidate).ifEmpty { clipboardCandidate }
+                            }
+                            DropdownMenuItem(
+                                enabled = clipboardCandidate.isNotEmpty(),
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = "Paste",
+                                            color = if (clipboardCandidate.isNotEmpty()) {
+                                                GooglePhoneColors.textPrimary(isDark)
+                                            } else {
+                                                GooglePhoneColors.textSecondary(isDark).copy(alpha = 0.5f)
+                                            },
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        if (formattedCandidate.isNotEmpty()) {
+                                            Text(
+                                                text = formattedCandidate,
+                                                fontSize = 12.sp,
+                                                color = GooglePhoneColors.highlight(isDark),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    if (clipboardCandidate.isNotEmpty()) {
+                                        number = clipboardCandidate
+                                    }
+                                    clipboardMenuExpanded = false
+                                },
+                            )
+                            if (number.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Copy",
+                                            color = GooglePhoneColors.textPrimary(isDark),
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        val cm = context.getSystemService(ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(ClipData.newPlainText("Phone number", number))
+                                        clipboardMenuExpanded = false
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Clear",
+                                            color = GooglePhoneColors.textSecondary(isDark),
+                                        )
+                                    },
+                                    onClick = {
+                                        number = ""
+                                        clipboardMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
 
                     Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                         androidx.compose.animation.AnimatedVisibility(

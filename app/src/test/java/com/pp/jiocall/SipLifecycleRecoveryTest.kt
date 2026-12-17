@@ -10,6 +10,7 @@ import com.pp.jiocall.data.JioMode
 import com.pp.jiocall.data.Provisioning
 import com.pp.jiocall.data.Store
 import com.pp.jiocall.data.Transport
+import com.pp.jiocall.jio.JioClient
 import com.pp.jiocall.sip.CallState
 import com.pp.jiocall.sip.RegState
 import com.pp.jiocall.sip.SipAccount
@@ -265,6 +266,69 @@ class SipLifecycleRecoveryTest {
                 agent.stop(unregister = false)
             }
         }
+    }
+
+    @Test
+    fun register502RefreshesCredentialsAndReRegisters() {
+        val states = CopyOnWriteArrayList<RegState>()
+        val refreshCalls = AtomicInteger(0)
+        val registerCount = AtomicInteger(0)
+        val agentRef = AtomicReference<SipAccount?>()
+        val initialAccount = testAccount(port = 0, password = "stale-pass")
+
+        val server = FakeTcpSipServer { _, _, out, msg ->
+            if (msg.method == "REGISTER") {
+                if (registerCount.incrementAndGet() == 1) {
+                    sendSipResponse(out, msg, 502, "Bad Gateway")
+                } else {
+                    sendSipResponse(out, msg, 200, "OK", extraHeaders = mapOf("Expires" to "60"))
+                }
+            }
+        }
+
+        server.use {
+            val account = initialAccount.copy(server = "127.0.0.1:${server.port}")
+            val agent = SipAccount(
+                context = newTestContext(),
+                initial = account,
+                settings = { AppSettings() },
+                onRegistration = { _, state, _, _ -> states += state },
+                onIncoming = { _, _ -> },
+                onCallUpdate = { _, _ -> },
+                onCredentialRefreshRequested = { _, _ ->
+                    refreshCalls.incrementAndGet()
+                    agentRef.get()?.updateAccount(account.copy(password = "fresh-pass"))
+                },
+            )
+            agentRef.set(agent)
+            try {
+                agent.start()
+                awaitCondition(
+                    8_000L,
+                    "REGISTER 502 must renew credentials and register again; states=$states, registers=${registerCount.get()}",
+                ) {
+                    states.contains(RegState.REGISTERED) && registerCount.get() >= 2 && refreshCalls.get() >= 1
+                }
+                assertTrue("502 must request fresh credentials", refreshCalls.get() >= 1)
+                assertTrue("A new REGISTER must be sent after 502", registerCount.get() >= 2)
+            } finally {
+                agent.stop(unregister = false)
+            }
+        }
+    }
+
+    @Test
+    fun routerCandidatesTryNumericAddressesBeforeRouterName() {
+        val client = JioClient(newTestContext())
+        val candidates = client.candidates()
+        assertTrue("At least one router address is needed", candidates.isNotEmpty())
+        assertEquals("jiofiber.local.html must be the last choice", "jiofiber.local.html", candidates.last())
+        assertTrue(
+            "Numeric addresses must come before the router name; got $candidates",
+            candidates.dropLast(1).all { it.matches(Regex("\\d+\\.\\d+\\.\\d+\\.\\d+")) },
+        )
+        assertEquals("127.0.0.1", client.numericHost("127.0.0.1"))
+        assertEquals("127.0.0.1", client.numericHost("localhost"))
     }
 
     @Test

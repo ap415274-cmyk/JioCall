@@ -8,7 +8,6 @@ import com.pp.jiocall.data.Account
 import com.pp.jiocall.data.AppSettings
 import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.PhoneUtils
-import com.pp.jiocall.jio.JioRouter
 import com.pp.jiocall.sip.AccountStatus
 import com.pp.jiocall.sip.SipEngine
 import kotlinx.coroutines.Dispatchers
@@ -22,7 +21,6 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 
 /** Everything the screens show, and the actions they trigger. */
@@ -101,17 +99,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val provisioning = account.provisioning ?: return
         viewModelScope.launch {
             _routerNote.value = "Requesting new credentials from ${provisioning.router}…"
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    jio.renewCredentials(provisioning.router, deviceName, provisioning.mode)
-                }
-            }
-                .onSuccess { credentials ->
-                    val now = System.currentTimeMillis() / 1000
-                    val updated = JioRouter.applyCredentials(account, credentials, provisioning.router)
-                        .copy(provisioning = provisioning.copy(expiresAt = credentials.validity?.let { now + it }))
-                    saveAccount(updated)
-                    _routerNote.value = "New credentials saved"
+            app.renewAccountNow(account)
+                .onSuccess { updated ->
+                    val modeText = if (updated.provisioning?.mode == com.pp.jiocall.data.JioMode.TEMPORARY &&
+                        provisioning.mode == com.pp.jiocall.data.JioMode.PERMANENT
+                    ) {
+                        "Switched to temporary credentials via ${updated.provisioning.router}"
+                    } else {
+                        "New credentials saved"
+                    }
+                    _routerNote.value = modeText
                 }
                 .onFailure { _routerNote.value = it.message ?: "Could not get new credentials" }
         }
@@ -155,6 +152,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }?.id
         return dial(entry.number, preferredAccountId)
     }
+
+    fun callBackVideo(entry: CallLogEntry): String? {
+        val preferredAccountId = accounts.value.firstOrNull {
+            it.enabled && entry.accountTitle.isNotEmpty() && it.title() == entry.accountTitle
+        }?.id
+        return dial(entry.number, preferredAccountId, video = true)
+    }
+
+    fun dialVideo(number: String): String? = dial(number, video = true)
 
     fun answer() = engine.answer()
 
@@ -206,6 +212,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearCalls() = app.clearCalls()
+
+    fun deleteCall(id: String) = app.deleteCall(id)
+
+    fun markMissedCallsSeen() = app.markMissedCallsSeen()
 
     fun refreshCalls() = app.refreshCalls()
 

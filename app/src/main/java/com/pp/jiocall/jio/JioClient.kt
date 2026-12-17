@@ -2,12 +2,16 @@ package com.pp.jiocall.jio
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Build
-import android.provider.Settings
 import com.pp.jiocall.data.JioMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.Locale
 
 /**
@@ -40,39 +44,108 @@ class JioClient(private val context: Context) {
         }
     }
 
-    /** Where to look for the router: its name, this device's default gateway,
-     *  then the usual addresses; without repeats. */
+    /** Where to look for the router, numeric addresses first: this device's
+     *  default gateway, then the usual router addresses, then the router name.
+     *  The name (`jiofiber.local.html`) only resolves through the router's own
+     *  DNS; Private DNS or a custom DNS on the phone makes it fail, so it must
+     *  never be the only or first choice. */
     fun candidates(): List<String> {
-        val hosts = mutableListOf(JioRouter.ROUTER_NAME)
+        val hosts = mutableListOf<String>()
         gateway()?.let { hosts += it }
         hosts += JioRouter.ROUTER_FALLBACK_IPS
+        hosts += JioRouter.ROUTER_NAME
         return hosts.distinct()
     }
 
-    /** The active network's default gateway, if Android knows it. */
-    private fun gateway(): String? = runCatching {
-        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        val network = manager.activeNetwork ?: return null
-        val properties = manager.getLinkProperties(network) ?: return null
-        properties.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
+    /** The active network's default IPv4 gateway on Wi-Fi/LAN, avoiding cellular or VPN routes. */
+    private fun gateway(): String? {
+        val manager = runCatching { context.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        val active = if (manager != null) runCatching { manager.activeNetwork }.getOrNull() else null
+        val caps = if (manager != null && active != null) {
+            runCatching { manager.getNetworkCapabilities(active) }.getOrNull()
+        } else {
+            null
+        }
+        if (manager != null && active != null && caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+            ipv4Gateway(manager, active)?.let { return it }
+        }
+        wifiGateway()?.let { return it }
+        if (manager != null && active != null &&
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) != true &&
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true
+        ) {
+            ipv4Gateway(manager, active)?.let { return it }
+        }
+        return null
+    }
+
+    private fun ipv4Gateway(manager: ConnectivityManager, network: Network): String? {
+        val properties = runCatching { manager.getLinkProperties(network) }.getOrNull() ?: return null
+        return properties.routes.firstOrNull {
+            it.isDefaultRoute && it.gateway is Inet4Address
+        }?.gateway?.hostAddress?.takeIf { it.isNotBlank() }
+    }
+
+    /** Older fallback: the Wi-Fi DHCP gateway, as the official Jio app reads it. */
+    @Suppress("DEPRECATION")
+    private fun wifiGateway(): String? = runCatching {
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java) ?: return null
+        val gateway = wifi.dhcpInfo?.gateway ?: return null
+        if (gateway == 0) return null
+        "${gateway and 0xFF}.${(gateway shr 8) and 0xFF}.${(gateway shr 16) and 0xFF}.${(gateway shr 24) and 0xFF}"
     }.getOrNull()
+
+    /** Turns a router name into its numeric IP. Requests and the saved SIP
+     *  proxy then keep working when DNS cannot resolve the name. */
+    fun numericHost(host: String): String {
+        val target = host.trim()
+        if (target.isEmpty()) return target
+        return runCatching {
+            val addresses = InetAddress.getAllByName(target)
+            (addresses.firstOrNull { it is Inet4Address } ?: addresses.firstOrNull())?.hostAddress ?: target
+        }.getOrDefault(target)
+    }
 
     /** The first candidate that describes a voice line. */
     suspend fun discover(): Pair<String, JioRouter.RouterAccount>? = withContext(Dispatchers.IO) {
         for (host in candidates()) {
-            val account = runCatching { requestAccount(host) }.getOrNull()
-            if (account != null) return@withContext host to account
+            val account = runCatching {
+                requestAccount(host, retryConnectionFailures = false, ioTimeoutMs = 4_000)
+            }.getOrNull()
+            if (account != null) return@withContext numericHost(host) to account
         }
         null
     }
 
     /** `http://<host>:8080/request_account`: the router's voice line. */
-    suspend fun requestAccount(host: String): JioRouter.RouterAccount = withContext(Dispatchers.IO) {
+    suspend fun requestAccount(
+        host: String,
+        retryConnectionFailures: Boolean = true,
+        ioTimeoutMs: Int = 8_000,
+    ): JioRouter.RouterAccount = withContext(Dispatchers.IO) {
         val target = host.trim()
         if (target.isEmpty()) throw JioException("enter the router's address")
-        val response = RouterHttp.get(target, JioRouter.ACCOUNT_PORT, "/request_account")
-        if (response.status !in 200..299) throw JioException("$target answered ${response.status}")
-        JioRouter.parseRouterAccount(response.body)
+        var response: RouterHttp.Response? = null
+        var lastError: JioException? = null
+        for (attempt in 0 until 3) {
+            try {
+                val answer = RouterHttp.get(
+                    target,
+                    JioRouter.ACCOUNT_PORT,
+                    "/request_account",
+                    ioTimeoutMs = ioTimeoutMs,
+                )
+                response = answer
+                if (answer.status !in 500..599 || attempt == 2) break
+            } catch (e: JioException) {
+                lastError = e
+                if (!retryConnectionFailures || attempt == 2) throw e
+            }
+            delay(250L * (attempt + 1))
+        }
+        val answer = response ?: throw lastError ?: JioException("$target did not answer")
+        if (answer.status !in 200..299) throw JioException("$target answered ${answer.status}", answer.status)
+        JioRouter.parseRouterAccount(answer.body)
             ?: throw JioException("$target has no SIP voice line")
     }
 
@@ -89,7 +162,7 @@ class JioClient(private val context: Context) {
     suspend fun requestCredentials(host: String, name: String, mode: JioMode): CredentialsAnswer =
         withContext(Dispatchers.IO) {
             val query = JioRouter.encodedQuery(JioRouter.credentialsQuery(name, mode, register = false))
-            val response = httpsGet(host, "/?$query")
+            val response = httpsGetWithRetry(host, "/?$query")
             if (response.status != 200) {
                 return@withContext CredentialsAnswer.Refused(response.status, shortDetail(response.body))
             }
@@ -104,11 +177,52 @@ class JioClient(private val context: Context) {
             is CredentialsAnswer.Refused -> if (mode == JioMode.PERMANENT) {
                 throw JioException(
                     "the router no longer has this device registered (${answer.status}); use Connect JioFiber/AirFiber again",
+                    answer.status,
                 )
             } else {
-                throw JioException("the router refused new credentials (${answer.status})${detailSuffix(answer.detail)}")
+                throw JioException(
+                    "the router refused new credentials (${answer.status})${detailSuffix(answer.detail)}",
+                    answer.status,
+                )
             }
         }
+
+    /** Renews credentials, trying the saved router address first and then the
+     *  usual router addresses (the gateway may have changed after a reboot).
+     *  Returns the address that answered and the credentials. */
+    suspend fun renewCredentialsAtAnyHost(
+        preferredHost: String,
+        name: String,
+        mode: JioMode,
+    ): Pair<String, JioRouter.Credentials> {
+        val preferred = preferredHost.trim()
+        val numeric = candidates().filterNot { it.equals(JioRouter.ROUTER_NAME, ignoreCase = true) }
+        // An old account may still name jiofiber.local.html. Try numeric
+        // addresses first so a broken DNS cannot block the renewal.
+        val hosts = if (preferred.isEmpty() || preferred.equals(JioRouter.ROUTER_NAME, ignoreCase = true)) {
+            (numeric + JioRouter.ROUTER_NAME).distinct()
+        } else {
+            (listOf(preferred) + numeric + JioRouter.ROUTER_NAME).distinct()
+        }
+        var firstError: Exception? = null
+        var lastError: Exception? = null
+        for ((index, host) in hosts.withIndex()) {
+            try {
+                val credentials = renewCredentials(host, name, mode)
+                return numericHost(host) to credentials
+            } catch (e: JioException) {
+                // If a reachable router explicitly refused this device (401/403), probing
+                // unrelated fallback IPs will not recover credentials and only wastes timeouts.
+                if (e.status == 401 || e.status == 403) throw e
+                if (index == 0) firstError = e
+                lastError = e
+            } catch (e: Exception) {
+                if (index == 0) firstError = e
+                lastError = e
+            }
+        }
+        throw firstError ?: lastError ?: JioException("no JioFiber/AirFiber router answered")
+    }
 
     /** An OTP on its way: where to, and the router's session for checking it. */
     data class OtpSession(val sentTo: String?, internal val cookie: String)
@@ -119,9 +233,12 @@ class JioClient(private val context: Context) {
         // URL-encode spaces/special chars so multi-word Android model names don't break HTTP request lines,
         // while keeping the router's expected trailing `&`.
         val query = JioRouter.encodedQuery(JioRouter.credentialsQuery(name, JioMode.PERMANENT, register = true)) + "&"
-        val response = httpsGet(host, "/?$query")
+        val response = httpsGetWithRetry(host, "/?$query")
         if (response.status != 200) {
-            throw JioException("the router didn't register this device (${response.status})${detailSuffix(response.body)}")
+            throw JioException(
+                "the router didn't register this device (${response.status})${detailSuffix(response.body)}",
+                response.status,
+            )
         }
         OtpSession(
             sentTo = response.header("X-AMN"),
@@ -134,9 +251,12 @@ class JioClient(private val context: Context) {
         val code = otp.trim()
         if (code.isEmpty() || !code.all { it.isDigit() }) throw JioException("enter the OTP's digits")
         val headers = if (session.cookie.isNotEmpty()) listOf("Cookie" to session.cookie) else emptyList()
-        val response = httpsGet(host, "/?OTP=$code", headers)
+        val response = httpsGetWithRetry(host, "/?OTP=$code", headers)
         if (response.status != 200) {
-            throw JioException("the router didn't accept the OTP (${response.status})${detailSuffix(response.body)}")
+            throw JioException(
+                "the router didn't accept the OTP (${response.status})${detailSuffix(response.body)}",
+                response.status,
+            )
         }
         Unit
     }
@@ -157,6 +277,29 @@ class JioClient(private val context: Context) {
         headers = headers,
         secure = true,
     )
+
+    /** Retries short 5xx answers (a busy router answers 502 while its voice
+     *  service restarts) and quick connection failures a few times. */
+    private suspend fun httpsGetWithRetry(
+        host: String,
+        path: String,
+        headers: List<Pair<String, String>> = emptyList(),
+    ): RouterHttp.Response {
+        var lastResponse: RouterHttp.Response? = null
+        var lastError: JioException? = null
+        for (attempt in 0 until 3) {
+            try {
+                val response = httpsGet(host, path, headers)
+                lastResponse = response
+                if (response.status !in 500..599) return response
+            } catch (e: JioException) {
+                lastError = e
+                if (attempt == 2) throw e
+            }
+            if (attempt < 2) delay(350L * (attempt + 1))
+        }
+        return lastResponse ?: throw lastError ?: JioException("the router did not answer")
+    }
 
     private fun detailSuffix(body: String): String {
         val text = shortDetail(body)

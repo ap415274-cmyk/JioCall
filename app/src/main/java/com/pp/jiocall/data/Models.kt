@@ -292,6 +292,8 @@ data class CallLogEntry(
     val accountTitle: String = "",
     val outgoing: Boolean = true,
     val missed: Boolean = false,
+    /** True when this missed call has not been seen in Recents yet. */
+    val unread: Boolean = false,
     val startedAt: Long = System.currentTimeMillis(),
     val durationSeconds: Long = 0,
     val recordingPath: String? = null,
@@ -341,6 +343,7 @@ data class CallLogEntry(
         put("account", accountTitle)
         put("outgoing", outgoing)
         put("missed", missed)
+        put("unread", unread)
         put("started_at", startedAt)
         put("duration", durationSeconds)
         if (recordingPath != null) put("recording_path", recordingPath)
@@ -353,12 +356,13 @@ data class CallLogEntry(
         private val CALENDAR_TL = ThreadLocal.withInitial { Calendar.getInstance() }
 
         fun fromJson(o: JSONObject): CallLogEntry = CallLogEntry(
-            id = o.optString("id", UUID.randomUUID().toString()),
+            id = o.optString("id", "").takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
             number = o.optString("number", ""),
             name = o.optString("name", ""),
             accountTitle = o.optString("account", ""),
             outgoing = o.optBoolean("outgoing", true),
             missed = o.optBoolean("missed", false),
+            unread = o.optBoolean("unread", false),
             startedAt = o.optLong("started_at", System.currentTimeMillis()),
             durationSeconds = o.optLong("duration", 0),
             recordingPath = if (o.has("recording_path") && !o.isNull("recording_path")) o.optString("recording_path").takeIf { it.isNotBlank() } else null,

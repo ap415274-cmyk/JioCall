@@ -12,6 +12,15 @@ import android.content.Intent
 class CallActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        CallService.handleNotificationAction(context, action)
+        if (action == CallService.ACTION_MISSED_CLEAR) {
+            val pending = goAsync()
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun finishOnce() {
+                if (finished.compareAndSet(false, true)) pending.finish()
+            }
+            CallService.handleNotificationAction(context, action, intent, onComplete = ::finishOnce)
+        } else {
+            CallService.handleNotificationAction(context, action, intent)
+        }
     }
 }

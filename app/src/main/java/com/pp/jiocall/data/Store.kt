@@ -56,6 +56,41 @@ class Store(context: Context) {
         calls
     }
 
+    /** Removes one call log entry and its recording file if no other entry uses it. */
+    fun deleteCall(id: String): List<CallLogEntry> = synchronized(lock) {
+        val current = loadCalls()
+        val removed = current.firstOrNull { it.id == id }
+        val next = current.filterNot { it.id == id }
+        val array = JSONArray()
+        next.forEach { array.put(it.toJson()) }
+        prefs.edit().putString(KEY_CALLS, array.toString()).apply()
+        val path = removed?.recordingPath
+        if (path != null && next.none { it.recordingPath == path }) {
+            runCatching { java.io.File(path).takeIf { it.exists() }?.delete() }
+        }
+        next
+    }
+
+    /** Marks every unread missed call as seen. Set [sync] when persisting from a BroadcastReceiver. */
+    fun markMissedSeen(sync: Boolean = false): List<CallLogEntry> = synchronized(lock) {
+        val current = loadCalls()
+        if (current.none { it.unread }) return current
+        val next = current.map { if (it.unread) it.copy(unread = false) else it }
+        val array = JSONArray()
+        next.forEach { array.put(it.toJson()) }
+        val editor = prefs.edit().putString(KEY_CALLS, array.toString())
+        if (sync) editor.commit() else editor.apply()
+        next
+    }
+
+    fun isFullScreenPromptDismissed(): Boolean = synchronized(lock) {
+        prefs.getBoolean(KEY_FULL_SCREEN_ASK_DISMISSED, false)
+    }
+
+    fun setFullScreenPromptDismissed(dismissed: Boolean = true) = synchronized(lock) {
+        prefs.edit().putBoolean(KEY_FULL_SCREEN_ASK_DISMISSED, dismissed).apply()
+    }
+
     fun clearCalls() = synchronized(lock) {
         loadCalls().mapNotNull { it.recordingPath }.distinct().forEach { path ->
             runCatching { java.io.File(path).takeIf { it.exists() }?.delete() }
@@ -88,6 +123,7 @@ class Store(context: Context) {
         const val KEY_SETTINGS = "settings"
         const val KEY_CALLS = "calls"
         const val KEY_CONTACTS = "contacts"
+        const val KEY_FULL_SCREEN_ASK_DISMISSED = "full_screen_ask_dismissed"
         const val MAX_CALLS = 200
     }
 }

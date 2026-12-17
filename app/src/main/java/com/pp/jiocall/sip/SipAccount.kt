@@ -578,7 +578,7 @@ class SipAccount(
             return
         }
 
-        if (endpointChanged || authChanged || registration == RegState.FAILED || registration == RegState.UNREGISTERED || transport == null) {
+        if (endpointChanged || authChanged || registration != RegState.REGISTERED || transport == null) {
             start()
         } else {
             reregisterInPlaceOnLiveTransport()
@@ -1480,13 +1480,15 @@ class SipAccount(
 
             else -> {
                 awaitingRegisterReply = false
-                publish(RegState.FAILED, "Registration failed (${message.statusCode} ${message.reason})", message.statusCode)
-                if (handleMidCallRegisterFailure(message.statusCode, triggerCredRefresh = message.statusCode == 403)) {
+                val code = message.statusCode
+                val refreshCredentials = code == 403 || code == 502 || code == 503 || code == 504
+                publish(RegState.FAILED, "Registration failed ($code ${message.reason})", code)
+                if (handleMidCallRegisterFailure(code, triggerCredRefresh = refreshCredentials)) {
                     return
                 }
                 transport?.close()
                 transport = null
-                if (message.statusCode == 403) {
+                if (refreshCredentials) {
                     scope.launch { onCredentialRefreshRequested?.invoke(account.id, false) }
                 }
                 scheduleRestart()
@@ -1601,6 +1603,8 @@ class SipAccount(
                 waited += 5_000L
                 if (call.state != CallState.ACTIVE && call.state != CallState.HELD) return@launch
                 if (!calls.containsKey(call.callId)) return@launch
+                if (!call.dialogOrphaned && transport?.isClosed() == false) return@launch
+                if (call.state == CallState.HELD) continue
                 val media = call.media ?: return@launch
                 val lastInbound = media.lastInboundAtMs()
                 val silentFor = if (lastInbound > 0L) elapsedOrWallMs() - lastInbound else waited

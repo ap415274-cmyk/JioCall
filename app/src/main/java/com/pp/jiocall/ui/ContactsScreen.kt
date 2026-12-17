@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.ContactsContract
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
@@ -52,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -70,10 +72,8 @@ import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.ContactItem
 import com.pp.jiocall.data.GooglePhoneColors
 import com.pp.jiocall.sip.AccountStatus
-import com.pp.jiocall.ui.components.CallHistoryDialog
 import com.pp.jiocall.ui.components.ContactAvatar
 import com.pp.jiocall.ui.components.ExpandableContactActions
-import com.pp.jiocall.ui.components.HistoryTarget
 import com.pp.jiocall.ui.components.RecordingPlaybackController
 import com.pp.jiocall.ui.components.rememberRecordingPlaybackController
 import kotlinx.coroutines.Dispatchers
@@ -145,10 +145,28 @@ fun ContactsScreen(
     precomputedRows: List<ContactRowUi>? = null,
     sharedPlayback: RecordingPlaybackController? = null,
     onSyncContactsIfNeeded: () -> Unit = onImportContacts,
+    onVideoCall: ((String) -> Unit)? = null,
+    onDeleteCall: ((CallLogEntry) -> Unit)? = null,
+    onHistoryVisibilityChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var expandedKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var historyRow by remember { mutableStateOf<ContactRowUi?>(null) }
+    var historyKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var historyFallbackName by rememberSaveable { mutableStateOf("") }
+    var historyFallbackNumber by rememberSaveable { mutableStateOf("") }
+    fun clearHistory() {
+        historyKey = null
+        historyFallbackName = ""
+        historyFallbackNumber = ""
+    }
+    // Back closes the open quick-action menu first, then clears search, then returns to Dial.
+    BackHandler(enabled = historyKey == null && expandedKey != null) { expandedKey = null }
+    LaunchedEffect(historyKey != null) {
+        onHistoryVisibilityChanged(historyKey != null)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onHistoryVisibilityChanged(false) }
+    }
     val playback = sharedPlayback ?: rememberRecordingPlaybackController(calls = calls, hasActiveCall = hasActiveCall)
 
     val regStatus = remember(accounts, statuses, isDark) {
@@ -200,6 +218,7 @@ fun ContactsScreen(
     }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    BackHandler(enabled = historyKey == null && expandedKey == null && searchQuery.isNotEmpty()) { searchQuery = "" }
 
     var fallbackRows by remember { mutableStateOf<List<ContactRowUi>>(emptyList()) }
     if (precomputedRows == null) {
@@ -238,7 +257,8 @@ fun ContactsScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 16.dp)
+                .focusProperties { canFocus = historyKey == null },
         ) {
             Spacer(Modifier.height(12.dp))
 
@@ -482,12 +502,21 @@ fun ContactsScreen(
                                     recentCount = row.recentCount,
                                     whatsAppEnabled = row.whatsAppEnabled,
                                     onShowAllRecents = {
-                                        historyRow = row
+                                        historyKey = row.key
+                                        historyFallbackName = contact.name
+                                        historyFallbackNumber = contact.number
                                     },
                                     onCall = {
                                         playback.stop()
                                         expandedKey = null
                                         onDial(contact.number)
+                                    },
+                                    onVideoCall = onVideoCall?.let { videoDial ->
+                                        {
+                                            playback.stop()
+                                            expandedKey = null
+                                            videoDial(contact.number)
+                                        }
                                     },
                                 )
                             }
@@ -515,19 +544,44 @@ fun ContactsScreen(
             )
         }
 
-        historyRow?.let { row ->
-            CallHistoryDialog(
-                target = HistoryTarget(title = row.contact.name, number = row.contact.number),
-                history = row.matchingHistory,
+        if (historyKey != null) {
+            val liveRow = remember(historyKey, allRows, historyFallbackNumber) {
+                allRows.firstOrNull { it.key == historyKey }
+                    ?: allRows.firstOrNull {
+                        historyFallbackNumber.isNotBlank() &&
+                            it.contact.number.trim() == historyFallbackNumber.trim()
+                    }
+            }
+            val liveName = liveRow?.contact?.name ?: historyFallbackName
+            val liveNumber = liveRow?.contact?.number ?: historyFallbackNumber
+            val liveHistory = remember(liveRow, calls, liveNumber) {
+                liveRow?.matchingHistory
+                    ?: com.pp.jiocall.ui.components.ContactActions.matchingHistory(calls, liveNumber)
+            }
+            CallHistoryScreen(
+                title = liveName,
+                number = liveNumber,
+                history = liveHistory,
                 isDark = isDark,
                 playback = playback,
                 onCall = {
                     playback.stop()
-                    historyRow = null
+                    clearHistory()
                     expandedKey = null
-                    onDial(row.contact.number)
+                    onDial(liveNumber)
                 },
-                onDismiss = { historyRow = null },
+                onDismiss = { clearHistory() },
+                onVideoCall = onVideoCall?.let { videoDial ->
+                    {
+                        playback.stop()
+                        clearHistory()
+                        expandedKey = null
+                        videoDial(liveNumber)
+                    }
+                },
+                onDeleteEntry = onDeleteCall?.let { delete ->
+                    { item -> delete(item) }
+                },
             )
         }
     }

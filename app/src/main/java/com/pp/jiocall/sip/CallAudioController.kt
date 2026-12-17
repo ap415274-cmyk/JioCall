@@ -86,8 +86,10 @@ internal class CallAudioController(
             val curMode = am.mode
             sessionToken = claimBaseline(mode = curMode, voiceVol = curVoice, musicVol = curMusic)
             claimed = true
-            if (maxVoice > 0 && curVoice < maxVoice) {
-                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, maxVoice, 0)
+            val targetVoice = (maxVoice * 0.75f).roundToInt().coerceIn(1, maxVoice.coerceAtLeast(1))
+            val minComfortVoice = (maxVoice * 0.5f).roundToInt()
+            if (maxVoice > 0 && curVoice < minComfortVoice) {
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVoice, 0)
             }
             if (maxMusic > 0 && curMusic < targetMusic) {
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
@@ -153,9 +155,19 @@ internal class CallAudioController(
         pendingDeviceReopen = false
     }
 
+    fun needsMicRecovery(): Boolean {
+        if (released.get()) return false
+        val systemMuted = runCatching { audioManager?.isMicrophoneMute == true }.getOrDefault(false)
+        return systemMuted || wasClientSilenced || hardwareMicMutedObserved || modeInterrupted || lostAudioFocus || pendingDeviceReopen
+    }
+
     fun setSpeaker(speakerOn: Boolean) {
         speakerPreferred = speakerOn
         val am = audioManager ?: return
+        runCatching { am.isMicrophoneMute = false }
+        if (am.mode != AudioManager.MODE_IN_COMMUNICATION) {
+            enterCommunicationModeAndWait(am, timeoutMs = 400L)
+        }
         applyDeviceRoute(am, speakerOn)
     }
 
@@ -235,6 +247,12 @@ internal class CallAudioController(
                         if (silencedNow) {
                             if (!wasClientSilenced) {
                                 Log.w(TAG, "Recording silenced by system audio policy (concurrent call/mute)")
+                                mainHandler.postDelayed({
+                                    if (!released.get() && activeSessionToken.get() == sessionToken && wasClientSilenced) {
+                                        Log.i(TAG, "Recording still silenced after delay -> triggering mic recovery")
+                                        notifyMicRecovery(forceReopenDevice = true)
+                                    }
+                                }, 700L)
                             }
                             wasClientSilenced = true
                             pendingDeviceReopen = true
