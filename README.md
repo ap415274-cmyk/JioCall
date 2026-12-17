@@ -36,7 +36,7 @@
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.9-release.apk`](releases/JioCall-v1.9-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.10-release.apk`](releases/JioCall-v1.10-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -84,6 +84,12 @@
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.10
+- **Smooth Jitter-Buffered Playback**: Configured PJSIP jitter buffer pre-buffering (`jbInit = 60`, `jbMinPre = 40`, `jbMaxPre = 160`, `jbMax = 400`) and playback/record latency (`sndPlayLatency = 140L`, `sndRecLatency = 120L`) to eliminate `prefetch=0` PLC chopping and `AudioTrack` underruns.
+- **Per-Device Speakerphone Volume Boost**: Fixed [`CallAudioController`](app/src/main/java/com/pp/jiocall/sip/CallAudioController.kt) to wait for Android 12+ HAL communication-device confirmation (`OnCommunicationDeviceChangedListener` + fallback check) before boosting per-device `STREAM_VOICE_CALL`, preventing quiet speakerphone routes from remaining stuck at index `1`.
+- **One-Way Audio (`rx=0`) Recovery & Warning**: Added [`InboundRtpStallDetector`](app/src/main/java/com/pp/jiocall/sip/DeadCallDetector.kt) to trigger a one-shot `PJSUA_CALL_REINIT_MEDIA` re-INVITE when outbound TX streams for 5 seconds with zero inbound RTP, plus a subtle `"No remote audio"` badge in [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt).
+- **Call-End Beep**: Added a smooth descending two-tone call-end chime (`660 Hz -> 440 Hz`) in [`ToneGenerator`](app/src/main/java/com/pp/jiocall/sip/ToneGenerator.kt) and deferred `AudioManager` teardown so call hangup feedback plays cleanly over the active earpiece or speakerphone route without HAL truncation.
 
 ### What's New in v1.9
 - **Mid-Call Drop Prevention (RusTone-aligned)**: Filtered spurious Android connectivity callbacks by usable non-cellular IP signature so unchanged IPs never tear down live sockets mid-call, disarmed [`DeadCallDetector`](app/src/main/java/com/pp/jiocall/sip/DeadCallDetector.kt) (and legacy transport-loss watchdogs) upon reconnect while tracking active video RX packets, deferred mid-call credential renewals and `probeRegistration()` calls, disabled unsolicited NAT Contact/Via/SDP rewrites, and held `PARTIAL_WAKE_LOCK` + `WifiLock` for the duration of active calls.

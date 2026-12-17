@@ -2,6 +2,7 @@ package com.pp.jiocall
 
 import com.pp.jiocall.sip.AudioTxStallDetector
 import com.pp.jiocall.sip.DeadCallDetector
+import com.pp.jiocall.sip.InboundRtpStallDetector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -179,5 +180,25 @@ class DeadCallDetectorTest {
         assertFalse(App.shouldNotifyIpChange(sig, ""))
         assertTrue(App.shouldNotifyIpChange(sig, "192.168.29.99"))
         assertTrue(App.shouldNotifyIpChange("", sig))
+    }
+
+    @Test
+    fun `inbound rx=0 stall with active tx triggers one-shot media recovery after 5s`() {
+        val detector = InboundRtpStallDetector(stallLimitMs = 5_000L, minTxPackets = 25L, maxAttempts = 1)
+        assertFalse(detector.observe(1_000L, callActive = true, onHold = false, audioActive = true, videoActive = false, rxPackets = 0L, txPackets = 40L))
+        assertFalse(detector.observe(3_000L, callActive = true, onHold = false, audioActive = true, videoActive = false, rxPackets = 0L, txPackets = 140L))
+        assertFalse(detector.observe(5_000L, callActive = true, onHold = false, audioActive = true, videoActive = false, rxPackets = 0L, txPackets = 240L))
+        // Triggers once at 6_000L (5_000ms elapsed since stall began at 1_000L)
+        assertTrue(detector.observe(6_000L, callActive = true, onHold = false, audioActive = true, videoActive = false, rxPackets = 0L, txPackets = 290L))
+        // Subsequent ticks do not re-trigger past maxAttempts=1
+        assertFalse(detector.observe(12_000L, callActive = true, onHold = false, audioActive = true, videoActive = false, rxPackets = 0L, txPackets = 590L))
+    }
+
+    @Test
+    fun `inbound recovery stays disarmed when rx flows, held, or video active`() {
+        val detector = InboundRtpStallDetector(stallLimitMs = 5_000L, minTxPackets = 25L, maxAttempts = 1)
+        assertFalse(detector.observe(1_000L, callActive = true, onHold = false, audioActive = true, videoActive = true, rxPackets = 0L, txPackets = 100L))
+        assertFalse(detector.observe(7_000L, callActive = true, onHold = true, audioActive = true, videoActive = false, rxPackets = 0L, txPackets = 200L))
+        assertFalse(detector.observe(13_000L, callActive = true, onHold = false, audioActive = true, videoActive = false, rxPackets = 5L, txPackets = 300L))
     }
 }

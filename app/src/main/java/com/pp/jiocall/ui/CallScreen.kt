@@ -990,68 +990,97 @@ private fun CallStatusRow(
         }
     }
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+    val liveQuality = qualityFlow?.collectAsStateWithLifecycle()?.value
+    val displayQuality = liveQuality ?: call.quality
+    val showNoRemoteAudio = call.state == CallState.ACTIVE &&
+        !call.onHold &&
+        elapsedSeconds >= 6L &&
+        displayQuality?.packetsRx == 0L
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (isCallActive) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            if (isCallActive) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .drawBehind {
+                            drawCircle(
+                                color = Color(0x5534D399),
+                                radius = size.minDimension * 0.9f,
+                            )
+                        }
+                        .clip(CircleShape)
+                        .background(Color(0xFF34D399)),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+
+            val statusText = when {
+                call.state == CallState.DIALING -> "Calling…"
+                call.state == CallState.RINGING && !call.outgoing && call.answering -> "Connecting…"
+                call.state == CallState.RINGING -> when {
+                    call.outgoing -> "Ringing…"
+                    call.videoOffered -> "Incoming video call"
+                    else -> "Incoming call"
+                }
+                call.state == CallState.HELD -> "Call on hold"
+                call.state == CallState.ACTIVE -> {
+                    val m = elapsedSeconds / 60
+                    val s = elapsedSeconds % 60
+                    String.format(java.util.Locale.US, "%02d:%02d", m, s)
+                }
+                call.state == CallState.ENDED -> "Call ended"
+                call.state == CallState.FAILED -> call.error ?: "Call failed"
+                else -> ""
+            }
+
+            val statusColor = when {
+                call.state == CallState.ACTIVE -> Color(0xFFF8FAFC)
+                call.state == CallState.HELD -> Color(0xFFFBBF24)
+                call.state == CallState.FAILED -> Color(0xFFFCA5A5)
+                call.state == CallState.ENDED -> Color(0xFF94A3B8)
+                // Ringing incoming is green to match the halo and answer handle.
+                call.state == CallState.RINGING && !call.outgoing && !call.answering -> Color(0xFF6EE7B7)
+                else -> lerp(Color(0xFF93C5FD), accentColor, 0.40f)
+            }
+
+            Text(
+                text = statusText,
+                fontSize = 17.sp,
+                fontWeight = if (isCallActive) FontWeight.SemiBold else FontWeight.Medium,
+                color = statusColor,
+            )
+
+            CallCodecBadge(
+                isCallActive = isCallActive,
+                accentColor = accentColor,
+                fallback = call.quality,
+                qualityFlow = qualityFlow,
+            )
+        }
+
+        if (showNoRemoteAudio) {
+            Spacer(Modifier.height(6.dp))
             Box(
                 modifier = Modifier
-                    .size(9.dp)
-                    .drawBehind {
-                        drawCircle(
-                            color = Color(0x5534D399),
-                            radius = size.minDimension * 0.9f,
-                        )
-                    }
-                    .clip(CircleShape)
-                    .background(Color(0xFF34D399)),
-            )
-            Spacer(Modifier.width(8.dp))
-        }
-
-        val statusText = when {
-            call.state == CallState.DIALING -> "Calling…"
-            call.state == CallState.RINGING && !call.outgoing && call.answering -> "Connecting…"
-            call.state == CallState.RINGING -> when {
-                call.outgoing -> "Ringing…"
-                call.videoOffered -> "Incoming video call"
-                else -> "Incoming call"
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x33F59E0B))
+                    .border(1.dp, Color(0x66FBBF24), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = "No remote audio",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFFFDE68A),
+                )
             }
-            call.state == CallState.HELD -> "Call on hold"
-            call.state == CallState.ACTIVE -> {
-                val m = elapsedSeconds / 60
-                val s = elapsedSeconds % 60
-                String.format(java.util.Locale.US, "%02d:%02d", m, s)
-            }
-            call.state == CallState.ENDED -> "Call ended"
-            call.state == CallState.FAILED -> call.error ?: "Call failed"
-            else -> ""
         }
-
-        val statusColor = when {
-            call.state == CallState.ACTIVE -> Color(0xFFF8FAFC)
-            call.state == CallState.HELD -> Color(0xFFFBBF24)
-            call.state == CallState.FAILED -> Color(0xFFFCA5A5)
-            call.state == CallState.ENDED -> Color(0xFF94A3B8)
-            // Ringing incoming is green to match the halo and answer handle.
-            call.state == CallState.RINGING && !call.outgoing && !call.answering -> Color(0xFF6EE7B7)
-            else -> lerp(Color(0xFF93C5FD), accentColor, 0.40f)
-        }
-
-        Text(
-            text = statusText,
-            fontSize = 17.sp,
-            fontWeight = if (isCallActive) FontWeight.SemiBold else FontWeight.Medium,
-            color = statusColor,
-        )
-
-        CallCodecBadge(
-            isCallActive = isCallActive,
-            accentColor = accentColor,
-            fallback = call.quality,
-            qualityFlow = qualityFlow,
-        )
     }
 }
 

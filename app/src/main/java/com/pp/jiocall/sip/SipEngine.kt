@@ -674,20 +674,35 @@ class SipEngine(private val context: Context, private val store: Store) {
                 active = null
                 ToneGenerator.releaseDtmf()
                 releaseProximityLock()
+                val wasLocallyDeclined = locallyDeclinedCallIds.remove(call.callId)
                 if (this.call.value?.callId == call.callId) {
-                    if (locallyDeclinedCallIds.remove(call.callId)) {
+                    if (wasLocallyDeclined) {
                         this.call.value = null
                     } else {
                         this.call.value = toSnapshot(call)
                         val lingerMs = if (call.state == CallState.FAILED) 2_600L else 1_200L
                         scheduleTerminalClear(call, lingerMs)
                     }
-                } else {
-                    locallyDeclinedCallIds.remove(call.callId)
+                }
+                val playBusyEndTone = !wasLocallyDeclined &&
+                    !call.answered && call.outgoing &&
+                    (call.failureCode == 486 || call.failureCode == 600 || call.failureCode == 480)
+                val playCleanEndBeep = !wasLocallyDeclined &&
+                    (call.answered || call.outgoing) && !playBusyEndTone
+                if (playBusyEndTone) {
+                    ToneGenerator.playBusyTone()
+                } else if (playCleanEndBeep) {
+                    ToneGenerator.playCallEndBeep()
+                }
+                val deferResetMs = when {
+                    playBusyEndTone -> 1_300L
+                    playCleanEndBeep -> 420L
+                    else -> 0L
                 }
                 scope.launch(Dispatchers.IO) {
                     finishedMedia?.stop()
                     runCatching { logCall(call) }
+                    if (deferResetMs > 0L) delay(deferResetMs)
                     if (synchronized(lock) { active == null }) {
                         runCatching {
                             val manager = context.getSystemService(AudioManager::class.java)

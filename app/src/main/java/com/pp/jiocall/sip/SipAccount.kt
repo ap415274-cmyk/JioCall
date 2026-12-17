@@ -2050,10 +2050,7 @@ class SipAccount(
                     // A video call the network refuses before it connects (488
                     // Not Acceptable Here: the destination has no video) is
                     // redialled as a voice call by SipEngine, so asking for video
-                    // never costs the call itself.
-                    if (message.statusCode == 486 || message.statusCode == 600 || message.statusCode == 480) {
-                        ToneGenerator.playBusyTone()
-                    }
+                    // never costs the call itself; SipEngine plays busy/end tones.
                     endWithError(call, "Call failed (${message.statusCode} ${message.reason})")
                 }
                 }

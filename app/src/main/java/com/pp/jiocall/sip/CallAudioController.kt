@@ -52,6 +52,8 @@ internal class CallAudioController(
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
     private var micMuteReceiver: BroadcastReceiver? = null
     @Volatile private var speakerPreferred: Boolean = false
+    @Volatile private var boostedEarpieceVolume: Boolean = false
+    @Volatile private var boostedSpeakerVolume: Boolean = false
     @Volatile private var sessionToken: Long = 0L
     @Volatile private var lostAudioFocus: Boolean = false
     @Volatile private var wasClientSilenced: Boolean = false
@@ -86,11 +88,6 @@ internal class CallAudioController(
             val curMode = am.mode
             sessionToken = claimBaseline(mode = curMode, voiceVol = curVoice, musicVol = curMusic)
             claimed = true
-            val targetVoice = (maxVoice * 0.75f).roundToInt().coerceIn(1, maxVoice.coerceAtLeast(1))
-            val minComfortVoice = (maxVoice * 0.5f).roundToInt()
-            if (maxVoice > 0 && curVoice < minComfortVoice) {
-                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVoice, 0)
-            }
             if (maxMusic > 0 && curMusic < targetMusic) {
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0)
             }
@@ -103,8 +100,10 @@ internal class CallAudioController(
         // 4. Transition HAL into MODE_IN_COMMUNICATION and wait for confirmation (API 31+)
         enterCommunicationModeAndWait(am, timeoutMs = 600L)
 
-        // 5. Apply initial output routing (Speaker / Bluetooth / Wired / Earpiece)
+        // 5. Apply initial output routing (Speaker / Bluetooth / Wired / Earpiece) and
+        // ensure the active route's per-device voice volume is at a comfortable level.
         applyDeviceRoute(am, speakerOn)
+        ensureComfortCallVolume(am, speakerOn, confirmedByHalCallback = false)
 
         // 6. Watch OS mic mute, recording silencing, mode preemption, and comm device changes
         registerMicRecoveryWatchers(am)
@@ -169,9 +168,54 @@ internal class CallAudioController(
             enterCommunicationModeAndWait(am, timeoutMs = 400L)
         }
         applyDeviceRoute(am, speakerOn)
+        ensureComfortCallVolume(am, speakerOn, confirmedByHalCallback = false)
     }
 
-    fun release() {
+    /**
+     * Android stores STREAM_VOICE_CALL volume per output device (earpiece vs speakerphone),
+     * and on API 31+ AudioPolicyManager switches hardware routes asynchronously hundreds of
+     * milliseconds after `setCommunicationDevice()`, so only read/boost the per-device volume
+     * once the HAL callback (or fallback timer) confirms the active route.
+     */
+    private fun ensureComfortCallVolume(
+        am: AudioManager,
+        speakerOn: Boolean,
+        confirmedByHalCallback: Boolean,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val expectedType = if (speakerOn) {
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            } else {
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            }
+            if (!confirmedByHalCallback) {
+                val token = sessionToken
+                mainHandler.postDelayed({
+                    if (!released.get() && isSessionOwner(token) && speakerPreferred == speakerOn) {
+                        ensureComfortCallVolume(am, speakerOn, confirmedByHalCallback = true)
+                    }
+                }, 700L)
+                return
+            }
+            val activeType = am.communicationDevice?.type
+            if (activeType != expectedType) return
+        }
+        val alreadyBoosted = if (speakerOn) boostedSpeakerVolume else boostedEarpieceVolume
+        if (alreadyBoosted) return
+        if (speakerOn) boostedSpeakerVolume = true else boostedEarpieceVolume = true
+        runCatching {
+            val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
+            val curVoice = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+            val targetVoice = (maxVoice * 0.75f).roundToInt().coerceIn(1, maxVoice.coerceAtLeast(1))
+            val minComfortVoice = (maxVoice * 0.5f).roundToInt()
+            if (maxVoice > 0 && curVoice < minComfortVoice) {
+                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVoice, 0)
+                Log.i(TAG, "Boosted STREAM_VOICE_CALL from $curVoice to $targetVoice (speaker=$speakerOn)")
+            }
+        }
+    }
+
+    fun release(deferModeResetMs: Long = 0L) {
         if (!released.compareAndSet(false, true)) return
         val am = audioManager ?: return
 
@@ -183,44 +227,56 @@ internal class CallAudioController(
             commDeviceListener = null
         }
 
-        // Only reset global AudioManager routing/mode/volumes if a newer call hasn't acquired an active session.
-        val baseline = consumeRestoreIfOwner(sessionToken)
-        if (baseline == null) {
-            abandonAudioFocus(am)
-            return
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { am.clearCommunicationDevice() }
-        } else {
-            @Suppress("DEPRECATION")
-            runCatching {
-                if (am.isBluetoothScoOn) {
-                    am.stopBluetoothSco()
-                    am.isBluetoothScoOn = false
+        val performTeardown = {
+            // Only reset global AudioManager routing/mode/volumes if a newer call hasn't acquired an active session.
+            val baseline = consumeRestoreIfOwner(sessionToken)
+            if (baseline == null) {
+                abandonAudioFocus(am)
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching { am.clearCommunicationDevice() }
+                } else {
+                    @Suppress("DEPRECATION")
+                    runCatching {
+                        if (am.isBluetoothScoOn) {
+                            am.stopBluetoothSco()
+                            am.isBluetoothScoOn = false
+                        }
+                        am.isSpeakerphoneOn = false
+                    }
                 }
-                am.isSpeakerphoneOn = false
+
+                runCatching {
+                    if (am.mode != AudioManager.MODE_RINGTONE && baseline.mode >= 0) {
+                        val targetMode = if (baseline.mode == AudioManager.MODE_RINGTONE) AudioManager.MODE_NORMAL else baseline.mode
+                        am.mode = if (targetMode == AudioManager.MODE_IN_COMMUNICATION) AudioManager.MODE_NORMAL else targetMode
+                    }
+                }
+
+                runCatching {
+                    if (baseline.voiceVol >= 0) {
+                        am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, baseline.voiceVol, 0)
+                    }
+                    if (baseline.musicVol >= 0) {
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, baseline.musicVol, 0)
+                    }
+                }
+
+                abandonAudioFocus(am)
+                Log.i(TAG, "Audio session released (mode=${am.mode})")
             }
         }
 
-        runCatching {
-            if (am.mode != AudioManager.MODE_RINGTONE && baseline.mode >= 0) {
-                val targetMode = if (baseline.mode == AudioManager.MODE_RINGTONE) AudioManager.MODE_NORMAL else baseline.mode
-                am.mode = if (targetMode == AudioManager.MODE_IN_COMMUNICATION) AudioManager.MODE_NORMAL else targetMode
-            }
+        if (deferModeResetMs > 0L && isSessionOwner(sessionToken)) {
+            val token = sessionToken
+            mainHandler.postDelayed({
+                if (isSessionOwner(token)) {
+                    performTeardown()
+                }
+            }, deferModeResetMs)
+        } else {
+            performTeardown()
         }
-
-        runCatching {
-            if (baseline.voiceVol >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, baseline.voiceVol, 0)
-            }
-            if (baseline.musicVol >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, baseline.musicVol, 0)
-            }
-        }
-
-        abandonAudioFocus(am)
-        Log.i(TAG, "Audio session released (mode=${am.mode})")
     }
 
     private fun notifyMicRecovery(forceReopenDevice: Boolean) {
@@ -455,6 +511,14 @@ internal class CallAudioController(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || commDeviceListener != null) return
         val listener = AudioManager.OnCommunicationDeviceChangedListener { device ->
             Log.d(TAG, "Communication device changed -> type=${device?.type} name=${device?.productName}")
+            if (device != null && !released.get() && isSessionOwner(sessionToken)) {
+                when (device.type) {
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ->
+                        ensureComfortCallVolume(am, speakerOn = true, confirmedByHalCallback = true)
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ->
+                        ensureComfortCallVolume(am, speakerOn = false, confirmedByHalCallback = true)
+                }
+            }
         }
         runCatching {
             am.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
@@ -493,6 +557,9 @@ internal class CallAudioController(
          * Returns the saved pre-call baseline and resets shared state only if [token] is still the
          * newest active session owner; otherwise returns `null` so the active session keeps owning it.
          */
+        internal fun isSessionOwner(token: Long): Boolean =
+            token > 0L && activeSessionToken.get() == token
+
         internal fun consumeRestoreIfOwner(token: Long): AudioBaselineRestore? =
             synchronized(baselineLock) {
                 if (activeSessionToken.get() != token) return null

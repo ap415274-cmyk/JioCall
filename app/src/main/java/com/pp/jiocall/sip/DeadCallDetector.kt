@@ -114,3 +114,49 @@ internal class AudioTxStallDetector(
         private const val NO_PACKETS = -1L
     }
 }
+
+/**
+ * Detects when an active, unheld audio call is actively transmitting outbound RTP
+ * but has received zero inbound RTP packets (`rx == 0`) since media activation,
+ * triggering a one-shot media re-INVITE recovery to re-negotiate the remote RTP path.
+ */
+internal class InboundRtpStallDetector(
+    private val stallLimitMs: Long = DEFAULT_STALL_LIMIT_MS,
+    private val minTxPackets: Long = DEFAULT_MIN_TX_PACKETS,
+    private val maxAttempts: Int = DEFAULT_MAX_ATTEMPTS,
+) {
+    private var stalledSinceMs = 0L
+    private var attempts = 0
+
+    fun observe(
+        nowMs: Long,
+        callActive: Boolean,
+        onHold: Boolean,
+        audioActive: Boolean,
+        videoActive: Boolean,
+        rxPackets: Long,
+        txPackets: Long,
+    ): Boolean {
+        if (attempts >= maxAttempts) return false
+        if (!callActive || onHold || !audioActive || videoActive || rxPackets > 0L || txPackets < minTxPackets) {
+            stalledSinceMs = 0L
+            return false
+        }
+        if (stalledSinceMs == 0L) {
+            stalledSinceMs = nowMs
+            return false
+        }
+        if (nowMs - stalledSinceMs < stallLimitMs) {
+            return false
+        }
+        attempts++
+        stalledSinceMs = 0L
+        return true
+    }
+
+    companion object {
+        const val DEFAULT_STALL_LIMIT_MS = 5_000L
+        const val DEFAULT_MIN_TX_PACKETS = 25L
+        const val DEFAULT_MAX_ATTEMPTS = 1
+    }
+}

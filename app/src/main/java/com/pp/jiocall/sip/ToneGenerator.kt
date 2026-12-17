@@ -8,6 +8,7 @@ import android.media.AudioTrack
 import android.util.Log
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -130,6 +131,84 @@ object ToneGenerator {
         Thread({
             playAndroidTone(android.media.ToneGenerator.TONE_SUP_CALL_WAITING, 400)
         }, "ToneGenerator-CallWaiting").start()
+    }
+
+    /**
+     * Crisp descending two-note chime (660 Hz -> 440 Hz, inspired by RusTone &
+     * modern dialers) played when an outgoing or connected call finishes cleanly.
+     */
+    fun playCallEndBeep() {
+        stopRingback()
+        Thread({
+            var track: AudioTrack? = null
+            try {
+                val sampleRate = SAMPLE_RATE
+                val firstSamples = (sampleRate * 0.120).roundToInt()
+                val secondSamples = (sampleRate * 0.190).roundToInt()
+                val totalSamples = firstSamples + secondSamples
+                val pcm = ShortArray(totalSamples)
+                val fadeSamples = (sampleRate * 0.008).roundToInt().coerceAtLeast(1)
+
+                fun fillNote(offset: Int, count: Int, freqHz: Double, decaySec: Double) {
+                    for (i in 0 until count) {
+                        val t = i.toDouble() / sampleRate
+                        val attack = ((i + 1).toDouble() / fadeSamples).coerceAtMost(1.0)
+                        val release = ((count - i).toDouble() / fadeSamples).coerceAtMost(1.0)
+                        val env = exp(-t / decaySec) * attack * release
+                        val sample = sin(2.0 * PI * freqHz * t) * env * 5200.0
+                        pcm[offset + i] = sample.roundToInt().coerceIn(-32767, 32767).toShort()
+                    }
+                }
+
+                fillNote(offset = 0, count = firstSamples, freqHz = 660.0, decaySec = 0.085)
+                fillNote(offset = firstSamples, count = secondSamples, freqHz = 440.0, decaySec = 0.135)
+
+                val minBytes = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                ).coerceAtLeast(sampleRate / 5)
+                val bufferBytes = minBytes.coerceAtLeast(totalSamples * 2)
+
+                track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    Log.w(TAG, "Call-end AudioTrack not initialized (state=${track.state})")
+                    return@Thread
+                }
+                track.play()
+                var offset = 0
+                while (offset < totalSamples) {
+                    val written = track.write(pcm, offset, totalSamples - offset)
+                    if (written <= 0) break
+                    offset += written
+                }
+                Thread.sleep(360L)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to play call-end beep: ${e.message}")
+            } finally {
+                runCatching { track?.pause() }
+                runCatching { track?.flush() }
+                runCatching { track?.stop() }
+                runCatching { track?.release() }
+            }
+        }, "ToneGenerator-CallEnd").start()
     }
 
     @Synchronized

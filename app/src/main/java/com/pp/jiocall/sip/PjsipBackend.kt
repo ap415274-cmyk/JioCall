@@ -228,13 +228,14 @@ internal object PjsipRuntime {
                 channelCount = 1L
                 noVad = true
                 sndUseSwClock = false
-                sndPlayLatency = 100L
-                sndRecLatency = 100L
-                // Leave jitter buffer adaptive (-1) so Wi-Fi jitter bursts do not chop speech.
-                jbInit = -1
-                jbMinPre = -1
-                jbMaxPre = -1
-                jbMax = -1
+                sndPlayLatency = 140L
+                sndRecLatency = 120L
+                // Pre-buffer ~2-3 frames (jbInit=60ms) so initial/mid-call Wi-Fi jitter and
+                // AudioTrack bursts do not drop to prefetch=0 and invoke PLC.
+                jbInit = 60
+                jbMinPre = 40
+                jbMaxPre = 160
+                jbMax = 400
             }
 
             context?.let { ctx ->
@@ -2033,7 +2034,7 @@ internal class PjsipAccountSession(
         }
 
         @Synchronized
-        fun pauseAudioRouting() {
+        fun pauseAudioRouting(deferModeResetMs: Long = 0L) {
             val ep = PjsipRuntime.withEndpoint { it }
             if (ep != null) {
                 val callAud = findCallAudioMedia()
@@ -2050,7 +2051,7 @@ internal class PjsipAccountSession(
                 micTransmitting = false
             }
             mediaConnected = false
-            audioController?.release()
+            audioController?.release(deferModeResetMs)
             audioController = null
         }
 
@@ -2289,6 +2290,7 @@ internal class PjsipAccountSession(
             mediaStallWatchdog = scope.launch {
                 val detector = DeadCallDetector()
                 val txStallDetector = AudioTxStallDetector()
+                val inboundStallDetector = InboundRtpStallDetector()
                 var dropLogged = false
                 while (isActive) {
                     delay(2_000L)
@@ -2358,6 +2360,50 @@ internal class PjsipAccountSession(
                             }
                         }
                     }
+                    val inboundStalled = inboundStallDetector.observe(
+                        nowMs = nowMs,
+                        callActive = sipCall.state == CallState.ACTIVE,
+                        onHold = sipCall.onHold,
+                        audioActive = probe?.first == true,
+                        videoActive = sipCall.videoActive || sipCall.wantVideo,
+                        rxPackets = probe?.second ?: 0L,
+                        txPackets = probe?.third ?: 0L,
+                    )
+                    if (inboundStalled) {
+                        Log.w(
+                            "JioCall",
+                            "PJSIP inbound RTP rx=0 with tx=${probe?.third} on ${sipCall.remoteNumber}; " +
+                                "sending one-shot REINIT_MEDIA re-INVITE",
+                        )
+                        reinviteForInboundRtpRecovery()
+                    }
+                }
+            }
+        }
+
+        private fun reinviteForInboundRtpRecovery() {
+            scope.launch {
+                if (calls[sipCall.callId] == null ||
+                    sipCall.state != CallState.ACTIVE ||
+                    sipCall.onHold ||
+                    sipCall.videoActive ||
+                    sipCall.wantVideo
+                ) {
+                    return@launch
+                }
+                PjsipRuntime.withEndpoint {
+                    runCatching {
+                        val prm = CallOpParam(true).apply {
+                            opt.audioCount = 1L
+                            opt.videoCount = 0L
+                            opt.textCount = 0L
+                            opt.flag = pjsua_call_flag.PJSUA_CALL_REINIT_MEDIA.toLong() or
+                                pjsua_call_flag.PJSUA_CALL_NO_MEDIA_SYNC.toLong()
+                        }
+                        reinvite(prm)
+                    }.onFailure { err ->
+                        Log.w("JioCall", "Inbound RTP recovery re-INVITE skipped/failed: ${err.message}")
+                    }
                 }
             }
         }
@@ -2404,7 +2450,15 @@ internal class PjsipAccountSession(
                 sipCall.recording = false
                 sipCall.recordingPath = if (f != null && f.exists() && f.length() > 44) f.absolutePath else ""
             }
-            pauseAudioRouting()
+            val playBusyEnd = !sipCall.answered && sipCall.outgoing &&
+                (sipCall.failureCode == 486 || sipCall.failureCode == 600 || sipCall.failureCode == 480)
+            val deferModeResetMs = when {
+                !sipCall.outgoing && !sipCall.answered -> 0L
+                playBusyEnd -> 1_300L
+                sipCall.answered || sipCall.outgoing -> 420L
+                else -> 0L
+            }
+            pauseAudioRouting(deferModeResetMs)
             videoController?.release()
             calls.remove(sipCall.callId)
             if (calls.isEmpty()) {
