@@ -3,6 +3,7 @@ package com.pp.jiocall.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColor
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -613,8 +614,9 @@ fun CallScreen(
             AnimatedContent(
                 targetState = isIncomingRinging to showControls,
                 transitionSpec = {
-                    (fadeIn(animationSpec = tween(200)) + scaleIn(initialScale = 0.96f, animationSpec = tween(200)))
-                        .togetherWith(fadeOut(animationSpec = tween(140)))
+                    ((fadeIn(animationSpec = tween(200)) + scaleIn(initialScale = 0.96f, animationSpec = tween(200)))
+                        .togetherWith(fadeOut(animationSpec = tween(140))))
+                        .using(SizeTransform(clip = false))
                 },
                 label = "callControlsMode",
             ) { (incomingMode, controlsVisible) ->
@@ -722,7 +724,7 @@ fun CallScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 28.dp),
+                            .padding(top = 24.dp, bottom = 28.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         CallFabButton(
