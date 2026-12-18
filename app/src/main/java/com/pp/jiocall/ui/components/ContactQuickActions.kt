@@ -38,6 +38,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,7 +71,7 @@ import com.pp.jiocall.R
 import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.GooglePhoneColors
 import com.pp.jiocall.data.PhoneUtils
-import java.io.File
+import com.pp.jiocall.sip.CallRecorder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -152,6 +154,27 @@ internal object ContactActions {
             Toast.makeText(context, "No messaging app found", Toast.LENGTH_SHORT).show()
         }
     }
+
+    /** Shares a saved call recording WAV using its MediaStore URI or FileProvider URI. */
+    fun shareRecording(context: Context, path: String) {
+        val uri = CallRecorder.shareableUri(context, path)
+        if (uri == null) {
+            Toast.makeText(context, "Recording file not found", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "audio/wav"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            context.startActivity(
+                Intent.createChooser(intent, "Share call recording").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onFailure {
+            Toast.makeText(context, "No app available to share audio", Toast.LENGTH_SHORT).show()
+        }
+    }
 }
 
 @Stable
@@ -170,6 +193,7 @@ class RecordingPlaybackController(
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private var audioFocusRequest: AudioFocusRequest? = null
     private var player: MediaPlayer? = null
+    private var prepared = false
 
     private fun requestFocus() {
         val am = audioManager ?: return
@@ -197,6 +221,7 @@ class RecordingPlaybackController(
         runCatching { player?.stop() }
         runCatching { player?.release() }
         player = null
+        prepared = false
         playingPath = null
         positionMs = 0
         durationMs = 0
@@ -217,6 +242,7 @@ class RecordingPlaybackController(
     /** Jumps to a position in the recording that is playing. */
     fun seekTo(ms: Int) {
         val mp = player ?: return
+        if (!prepared) return
         runCatching { mp.seekTo(ms.coerceAtLeast(0)) }
         positionMs = ms.coerceAtLeast(0)
     }
@@ -232,57 +258,71 @@ class RecordingPlaybackController(
         }
         stop()
         requestFocus()
-        val created = runCatching {
-            MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                setDataSource(path)
-                setOnPreparedListener { mp ->
-                    if (player === mp && !getHasActiveCall()) {
-                        durationMs = mp.duration.coerceAtLeast(0)
-                        positionMs = 0
-                        mp.start()
-                    } else {
-                        if (player === mp) {
-                            playingPath = null
-                            player = null
-                        }
-                        abandonFocus()
-                        runCatching { mp.release() }
-                    }
-                }
-                setOnCompletionListener { mp ->
-                    if (player === mp) {
-                        playingPath = null
-                        player = null
-                        positionMs = 0
-                        durationMs = 0
-                        abandonFocus()
-                    }
-                    runCatching { mp.release() }
-                }
-                setOnErrorListener { mp, _, _ ->
-                    if (player === mp) {
-                        playingPath = null
-                        player = null
-                        abandonFocus()
-                    }
-                    runCatching { mp.release() }
-                    true
-                }
-                prepareAsync()
+        val created = MediaPlayer()
+        val ok = runCatching {
+            created.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            if (path.startsWith("content://")) {
+                created.setDataSource(context, Uri.parse(path))
+            } else {
+                created.setDataSource(path)
             }
-        }.onFailure {
-            abandonFocus()
-            Toast.makeText(context, "Cannot play recording", Toast.LENGTH_SHORT).show()
-        }.getOrNull()
-        if (created != null) {
+            created.setOnPreparedListener { mp ->
+                if (player === mp && !getHasActiveCall()) {
+                    prepared = true
+                    durationMs = mp.duration.coerceAtLeast(0)
+                    positionMs = 0
+                    mp.start()
+                } else {
+                    if (player === mp) {
+                        prepared = false
+                        playingPath = null
+                        player = null
+                    }
+                    abandonFocus()
+                    runCatching { mp.release() }
+                }
+            }
+            created.setOnCompletionListener { mp ->
+                if (player === mp) {
+                    prepared = false
+                    playingPath = null
+                    player = null
+                    positionMs = 0
+                    durationMs = 0
+                    abandonFocus()
+                }
+                runCatching { mp.release() }
+            }
+            created.setOnErrorListener { mp, _, _ ->
+                if (player === mp) {
+                    prepared = false
+                    playingPath = null
+                    player = null
+                    abandonFocus()
+                }
+                runCatching { mp.release() }
+                true
+            }
+            // Assign before prepareAsync so listeners and stop() always see the active player.
             player = created
             playingPath = path
+            prepared = false
+            created.prepareAsync()
+        }.isSuccess
+        if (!ok) {
+            if (player === created) {
+                player = null
+                playingPath = null
+                prepared = false
+            }
+            runCatching { created.release() }
+            abandonFocus()
+            Toast.makeText(context, "Cannot play recording", Toast.LENGTH_SHORT).show()
         }
     }
 }
@@ -338,13 +378,20 @@ fun rememberRecordingPlaybackController(
     }
 
     LaunchedEffect(calls) {
-        val paths = calls.mapNotNull { it.recordingPath }.distinct()
+        val paths = calls.mapNotNull { it.recordingPath?.takeIf { p -> p.isNotBlank() } }.distinct()
         controller.availableRecordings = if (paths.isEmpty()) {
             emptySet()
         } else {
             withContext(Dispatchers.IO) {
-                paths.filterTo(mutableSetOf()) { File(it).exists() }
+                paths.filterTo(mutableSetOf()) { CallRecorder.isRecordingAvailable(context, it) }
             }
+        }
+    }
+
+    LaunchedEffect(controller.playingPath) {
+        while (controller.playingPath != null) {
+            controller.refreshProgress()
+            kotlinx.coroutines.delay(250)
         }
     }
 
@@ -377,6 +424,104 @@ internal fun formatPlaybackTime(ms: Int): String {
 }
 
 /**
+ * Compact docked/inline playback bar showing recording filename, seek scrubber, and share/stop actions.
+ */
+@Composable
+fun InlineRecordingPlayerBar(
+    playingPath: String,
+    isDark: Boolean,
+    playback: RecordingPlaybackController,
+    onShare: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val title = remember(playingPath) { CallRecorder.recordingDisplayName(context, playingPath) }
+    val total = playback.durationMs.coerceAtLeast(1)
+    val livePos = playback.positionMs.coerceIn(0, total)
+    var draggingPos by remember(playingPath) { mutableStateOf<Float?>(null) }
+    val shownPos = (draggingPos?.toInt() ?: livePos).coerceIn(0, total)
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = GooglePhoneColors.surfaceElevated(isDark),
+        border = BorderStroke(1.dp, GooglePhoneColors.highlight(isDark).copy(alpha = 0.35f)),
+        tonalElevation = 3.dp,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(GooglePhoneColors.highlight(isDark).copy(alpha = 0.16f))
+                        .clickable { playback.toggle(playingPath) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_pause),
+                        contentDescription = "Stop recording",
+                        tint = GooglePhoneColors.highlight(isDark),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GooglePhoneColors.textPrimary(isDark),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${formatPlaybackTime(shownPos)} / ${formatPlaybackTime(total)}",
+                        fontSize = 11.sp,
+                        color = GooglePhoneColors.textSecondary(isDark),
+                    )
+                }
+                if (onShare != null) {
+                    IconButton(onClick = onShare, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_share),
+                            contentDescription = "Share recording",
+                            tint = GooglePhoneColors.highlight(isDark),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                IconButton(onClick = { playback.stop() }, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close player",
+                        tint = GooglePhoneColors.textSecondary(isDark),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Slider(
+                value = shownPos.toFloat(),
+                onValueChange = { draggingPos = it },
+                onValueChangeFinished = {
+                    draggingPos?.let { playback.seekTo(it.toInt()) }
+                    draggingPos = null
+                },
+                valueRange = 0f..total.toFloat(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/**
  * Google Phone / Samsung One UI expandable inline quick-action menu displayed
  * underneath a tapped Contact or Recent call item.
  * Computes number metadata lazily only when visible.
@@ -392,6 +537,10 @@ fun ExpandableContactActions(
     recentCount: Int = 0,
     subtitle: String? = null,
     whatsAppEnabled: Boolean? = null,
+    recordingPath: String? = null,
+    isRecordingPlaying: Boolean = false,
+    onToggleRecording: (() -> Unit)? = null,
+    onShareRecording: (() -> Unit)? = null,
     onVideoCall: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
 ) {
@@ -434,6 +583,76 @@ fun ExpandableContactActions(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 8.dp),
                     )
+                    Spacer(Modifier.height(10.dp))
+                }
+                if (!recordingPath.isNullOrBlank() && onToggleRecording != null) {
+                    val recTitle = remember(recordingPath) { CallRecorder.recordingDisplayName(context, recordingPath) }
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(onClick = onToggleRecording),
+                        shape = RoundedCornerShape(14.dp),
+                        color = GooglePhoneColors.chipBg(isDark),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isRecordingPlaying) GooglePhoneColors.highlight(isDark).copy(alpha = 0.55f) else GooglePhoneColors.cardBorder(isDark),
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isRecordingPlaying) Color(0xFFD32F2F).copy(alpha = 0.16f)
+                                        else GooglePhoneColors.highlight(isDark).copy(alpha = 0.16f),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(if (isRecordingPlaying) R.drawable.ic_pause else R.drawable.ic_play_arrow),
+                                    contentDescription = if (isRecordingPlaying) "Pause recording" else "Play recording",
+                                    tint = if (isRecordingPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isRecordingPlaying) "Playing call recording" else "Play latest recording",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = GooglePhoneColors.textPrimary(isDark),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = recTitle,
+                                    fontSize = 11.sp,
+                                    color = GooglePhoneColors.textSecondary(isDark),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (onShareRecording != null) {
+                                IconButton(onClick = onShareRecording, modifier = Modifier.size(32.dp)) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_share),
+                                        contentDescription = "Share recording",
+                                        tint = GooglePhoneColors.highlight(isDark),
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(10.dp))
                 }
 

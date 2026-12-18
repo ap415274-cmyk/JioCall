@@ -52,7 +52,7 @@ internal class DeadCallDetector(
             lastProgressAtMs = nowMs
             return false
         }
-        if (rxPackets > lastRx) {
+        if (lastRx < 0L || rxPackets != lastRx) {
             lastRx = rxPackets
             lastProgressAtMs = nowMs
             return false
@@ -92,7 +92,7 @@ internal class AudioTxStallDetector(
             lastProgressAtMs = nowMs
             return false
         }
-        if (lastTx < 0L || txPackets > lastTx) {
+        if (lastTx < 0L || txPackets != lastTx) {
             lastTx = txPackets
             lastProgressAtMs = nowMs
             return false

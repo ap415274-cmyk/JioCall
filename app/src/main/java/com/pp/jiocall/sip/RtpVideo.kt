@@ -126,6 +126,9 @@ class RtpVideo {
 
     fun stop() {
         running = false
+        val rx = rxThread
+        val rtcp = rtcpThread
+        val recovery = recoveryThread
         runCatching { socket?.close() }
         runCatching { rtcpSocket?.close() }
         socket = null
@@ -137,6 +140,10 @@ class RtpVideo {
         rxThread = null
         rtcpThread = null
         recoveryThread = null
+        listOfNotNull(rx, rtcp, recovery).forEach { thread ->
+            thread.interrupt()
+            runCatching { thread.join(300L) }
+        }
     }
 
     /** Sends one encoded frame (its NAL units) as a burst of RTP packets. */

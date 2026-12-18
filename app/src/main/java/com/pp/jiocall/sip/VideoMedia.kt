@@ -38,9 +38,9 @@ interface VideoSurfaceTarget {
      * destroyed SurfaceView (for example during ringing -> active screen transitions) cannot
      * wipe out a newer SurfaceView's surface.
      */
-    fun clearRemoteSurface(surface: Surface) = setRemoteSurface(null)
+    fun clearRemoteSurface(surface: Surface)
 
-    fun clearPreviewSurface(surface: Surface) = setPreviewSurface(null)
+    fun clearPreviewSurface(surface: Surface)
 
     /** Our picture's width / height, so the preview is never stretched. */
     val previewAspect: Float get() = 4f / 3f
@@ -147,6 +147,10 @@ class VideoMedia(private val context: Context, private val label: String = "call
         stopCamera()
         runCatching { transport.stop() }
         stopDecoder()
+        val encThread = encoderThread
+        encoderThread = null
+        encThread?.interrupt()
+        runCatching { encThread?.join(500L) }
         synchronized(encoderLock) {
             runCatching { encoder?.stop() }
             runCatching { encoder?.release() }
@@ -154,8 +158,6 @@ class VideoMedia(private val context: Context, private val label: String = "call
             runCatching { encoderSurface?.release() }
             encoderSurface = null
         }
-        encoderThread?.interrupt()
-        encoderThread = null
         runCatching { cameraThread?.quitSafely() }
         cameraThread = null
         cameraHandler = null
@@ -168,6 +170,14 @@ class VideoMedia(private val context: Context, private val label: String = "call
             stopDecoder()
             startDecoder()
         }
+    }
+
+    override fun clearRemoteSurface(surface: Surface) {
+        if (decoderSurface === surface) setRemoteSurface(null)
+    }
+
+    override fun clearPreviewSurface(surface: Surface) {
+        if (previewSurface === surface) setPreviewSurface(null)
     }
 
     override fun setPreviewSurface(surface: Surface?) {
@@ -312,8 +322,10 @@ class VideoMedia(private val context: Context, private val label: String = "call
     private fun stopDecoder() {
         val codec = decoder
         decoder = null
-        decoderThread?.interrupt()
+        val thread = decoderThread
         decoderThread = null
+        thread?.interrupt()
+        runCatching { thread?.join(300L) }
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
     }

@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -59,8 +60,11 @@ internal object RouterHttp {
         var socket: Socket = raw
         if (secure) {
             socket = try {
-                (insecureContext().socketFactory.createSocket(raw, target, port, true) as SSLSocket).also {
-                    runCatching { it.startHandshake() }
+                // The Jio router has a self-signed, possibly old certificate, so trust it
+                // only for local/private addresses. Public hosts use the system trust store.
+                val context = if (isLocalAddress(address)) insecureContext() else SSLContext.getDefault()
+                (context.socketFactory.createSocket(raw, target, port, true) as SSLSocket).also {
+                    it.startHandshake()
                 }
             } catch (e: Exception) {
                 runCatching { raw.close() }
@@ -84,7 +88,15 @@ internal object RouterHttp {
             val collected = ByteArrayOutputStream()
             val buffer = ByteArray(8_192)
             while (true) {
-                val read = runCatching { input.read(buffer) }.getOrElse { -1 }
+                val read = try {
+                    input.read(buffer)
+                } catch (timeout: SocketTimeoutException) {
+                    throw JioException("$target took too long to answer")
+                } catch (e: java.io.IOException) {
+                    // Routers often close without TLS close_notify after the full answer.
+                    if (collected.size() > 0) break
+                    throw JioException("cannot read the answer from $target: ${e.message}")
+                }
                 if (read < 0) break
                 collected.write(buffer, 0, read)
             }
@@ -125,26 +137,33 @@ internal object RouterHttp {
 
     /** The data of a `Transfer-Encoding: chunked` body. */
     fun dechunk(body: ByteArray): ByteArray {
-        var data = body
         val out = ByteArrayOutputStream()
-        while (true) {
-            var index = 0
-            while (index + 1 < data.size &&
-                !(data[index] == '\r'.code.toByte() && data[index + 1] == '\n'.code.toByte())
+        var offset = 0
+        while (offset < body.size) {
+            var lineEnd = offset
+            while (lineEnd + 1 < body.size &&
+                !(body[lineEnd] == '\r'.code.toByte() && body[lineEnd + 1] == '\n'.code.toByte())
             ) {
-                index++
+                lineEnd++
             }
-            if (index + 1 >= data.size) break
-            val sizeText = String(data, 0, index, Charsets.ISO_8859_1).substringBefore(';').trim()
+            if (lineEnd + 1 >= body.size) break
+            val sizeText = String(body, offset, lineEnd - offset, Charsets.ISO_8859_1).substringBefore(';').trim()
             val size = sizeText.toIntOrNull(16) ?: break
-            val start = index + 2
-            if (size == 0 || start + size > data.size) break
-            out.write(data, start, size)
-            val next = start + size + 2
-            if (next >= data.size) break
-            data = data.copyOfRange(next, data.size)
+            val start = lineEnd + 2
+            if (size == 0 || start + size > body.size) break
+            out.write(body, start, size)
+            offset = start + size + 2
+            if (offset >= body.size) break
         }
         return out.toByteArray()
+    }
+
+    private fun isLocalAddress(address: InetAddress): Boolean {
+        if (address.isAnyLocalAddress || address.isLoopbackAddress ||
+            address.isLinkLocalAddress || address.isSiteLocalAddress
+        ) return true
+        val bytes = address.address
+        return bytes.size == 16 && (bytes[0].toInt() and 0xFE) == 0xFC
     }
 
     /** Accepts the router's certificate as it is: self-signed, and an old

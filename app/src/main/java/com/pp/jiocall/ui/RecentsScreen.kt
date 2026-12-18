@@ -1,10 +1,15 @@
 package com.pp.jiocall.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -47,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,8 +63,10 @@ import com.pp.jiocall.data.Account
 import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.GooglePhoneColors
 import com.pp.jiocall.sip.AccountStatus
+import com.pp.jiocall.ui.components.ContactActions
 import com.pp.jiocall.ui.components.ContactAvatar
 import com.pp.jiocall.ui.components.ExpandableContactActions
+import com.pp.jiocall.ui.components.InlineRecordingPlayerBar
 import com.pp.jiocall.ui.components.RecordingPlaybackController
 import com.pp.jiocall.ui.components.rememberRecordingPlaybackController
 import kotlinx.coroutines.Dispatchers
@@ -129,6 +137,7 @@ fun RecentsScreen(
         onDispose { onHistoryVisibilityChanged(false) }
     }
 
+    val context = LocalContext.current
     val playback = sharedPlayback ?: rememberRecordingPlaybackController(calls = calls, hasActiveCall = hasActiveCall)
 
     val regStatus = remember(accounts, statuses, isDark) {
@@ -299,7 +308,9 @@ fun RecentsScreen(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 88.dp),
+                    contentPadding = PaddingValues(
+                        bottom = if (playback.playingPath != null && historyKey == null) 144.dp else 88.dp,
+                    ),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(
@@ -310,8 +321,25 @@ fun RecentsScreen(
                         val entry = item.entry
                         val isExpanded = expandedKey == item.key
                         val displayName = item.displayName
-                        val nameWithCount = if (item.count > 1) "$displayName (${item.count})" else displayName
                         val isMissed = item.latestMissed
+                        val missedTextColor = if (isDark) Color(0xFFF28B82) else Color(0xFFD93025)
+                        val recPath = item.recordingPath?.takeIf { item.hasRecording }
+                        val isPlaying = recPath != null && playback.playingPath == recPath
+                        val dirIconRes = when {
+                            isMissed -> R.drawable.ic_call_missed
+                            entry.outgoing -> R.drawable.ic_call_made
+                            else -> R.drawable.ic_call_received
+                        }
+                        val dirColor = when {
+                            isMissed -> missedTextColor
+                            entry.outgoing -> GooglePhoneColors.highlight(isDark)
+                            else -> GooglePhoneColors.CallGreen
+                        }
+                        val dirLabel = when {
+                            isMissed -> "Missed"
+                            entry.outgoing -> "Outgoing"
+                            else -> "Incoming"
+                        }
 
                         Column(
                             modifier = Modifier
@@ -325,10 +353,10 @@ fun RecentsScreen(
                             if (item.isFirstInBucket && searchQuery.isEmpty() && activeFilter == RecentsFilter.ALL) {
                                 Text(
                                     text = item.dateBucket,
-                                    fontSize = 12.sp,
+                                    fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = GooglePhoneColors.highlight(isDark),
-                                    modifier = Modifier.padding(start = 6.dp, top = 4.dp, bottom = 4.dp),
+                                    modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 4.dp),
                                 )
                             }
 
@@ -367,47 +395,46 @@ fun RecentsScreen(
                                             size = 44.dp,
                                         )
 
-                                        Spacer(Modifier.width(14.dp))
+                                        Spacer(Modifier.width(12.dp))
 
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = nameWithCount,
-                                                fontSize = 15.5.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = if (isMissed) Color(0xFFE53935) else GooglePhoneColors.textPrimary(isDark),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Spacer(Modifier.height(3.dp))
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
-                                                    text = when {
-                                                        isMissed -> "✕"
-                                                        entry.outgoing -> "↗"
-                                                        else -> "↙"
-                                                    },
-                                                    fontSize = 13.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = when {
-                                                        isMissed -> Color(0xFFE53935)
-                                                        entry.outgoing -> GooglePhoneColors.highlight(isDark)
-                                                        else -> GooglePhoneColors.CallGreen
-                                                    },
+                                                    text = displayName,
+                                                    fontSize = 15.5.sp,
+                                                    fontWeight = if (isMissed) FontWeight.SemiBold else FontWeight.Medium,
+                                                    color = if (isMissed) missedTextColor else GooglePhoneColors.textPrimary(isDark),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
                                                 )
-                                                Spacer(Modifier.width(6.dp))
+                                                if (item.count > 1) {
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text(
+                                                        text = "(${item.count})",
+                                                        fontSize = 13.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = if (isMissed) missedTextColor.copy(alpha = 0.9f) else GooglePhoneColors.textSecondary(isDark),
+                                                    )
+                                                }
+                                            }
+                                            Spacer(Modifier.height(3.dp))
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(
+                                                    painter = painterResource(dirIconRes),
+                                                    contentDescription = dirLabel,
+                                                    tint = dirColor,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Spacer(Modifier.width(5.dp))
                                                 Text(
                                                     text = buildString {
-                                                        if (entry.accountTitle.isNotEmpty()) {
-                                                            append(entry.accountTitle)
-                                                            append(" • ")
-                                                        }
+                                                        append(dirLabel)
+                                                        append(" • ")
                                                         append(item.timeText)
                                                         if (item.durationText.isNotEmpty()) {
                                                             append(" • ")
                                                             append(item.durationText)
-                                                        }
-                                                        if (item.hasRecording) {
-                                                            append(" • Rec")
                                                         }
                                                     },
                                                     fontSize = 12.5.sp,
@@ -416,31 +443,99 @@ fun RecentsScreen(
                                                     overflow = TextOverflow.Ellipsis,
                                                 )
                                             }
+                                            if (entry.accountTitle.isNotEmpty() || item.hasRecording) {
+                                                Spacer(Modifier.height(5.dp))
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    if (entry.accountTitle.isNotEmpty()) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = GooglePhoneColors.chipBg(isDark),
+                                                        ) {
+                                                            Text(
+                                                                text = entry.accountTitle,
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = GooglePhoneColors.textSecondary(isDark),
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                    if (recPath != null) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = if (isPlaying) {
+                                                                Color(0xFFD32F2F).copy(alpha = 0.14f)
+                                                            } else {
+                                                                GooglePhoneColors.highlight(isDark).copy(alpha = 0.14f)
+                                                            },
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .clickable { playback.toggle(recPath) },
+                                                        ) {
+                                                            Row(
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                            ) {
+                                                                Icon(
+                                                                    painter = painterResource(
+                                                                        if (isPlaying) R.drawable.ic_pause else R.drawable.ic_graphic_eq,
+                                                                    ),
+                                                                    contentDescription = null,
+                                                                    tint = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
+                                                                    modifier = Modifier.size(12.dp),
+                                                                )
+                                                                Spacer(Modifier.width(4.dp))
+                                                                Text(
+                                                                    text = when {
+                                                                        isPlaying -> "Playing"
+                                                                        item.recordedCount > 1 -> "Recorded (${item.recordedCount})"
+                                                                        else -> "Recorded"
+                                                                    },
+                                                                    fontSize = 10.5.sp,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    color = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
 
-                                        val recPath = item.recordingPath ?: entry.recordingPath
-                                        if (recPath != null && item.hasRecording) {
-                                            val isPlaying = playback.playingPath == recPath
-                                            IconButton(
-                                                onClick = { playback.toggle(recPath) },
-                                                modifier = Modifier.size(36.dp),
+                                        if (recPath != null) {
+                                            Spacer(Modifier.width(4.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(36.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (isPlaying) Color(0xFFD32F2F).copy(alpha = 0.14f)
+                                                        else GooglePhoneColors.highlight(isDark).copy(alpha = 0.12f),
+                                                    )
+                                                    .clickable { playback.toggle(recPath) },
+                                                contentAlignment = Alignment.Center,
                                             ) {
                                                 Icon(
                                                     painter = painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play_arrow),
                                                     contentDescription = if (isPlaying) "Stop Recording" else "Play Recording",
                                                     tint = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
-                                                    modifier = Modifier.size(20.dp),
+                                                    modifier = Modifier.size(19.dp),
                                                 )
                                             }
                                         }
 
-                                        Spacer(Modifier.width(4.dp))
+                                        Spacer(Modifier.width(6.dp))
 
                                         Box(
                                             modifier = Modifier
-                                                .size(38.dp)
+                                                .size(40.dp)
                                                 .clip(CircleShape)
-                                                .background(GooglePhoneColors.chipBg(isDark))
+                                                .background(GooglePhoneColors.CallGreen.copy(alpha = 0.14f))
                                                 .clickable {
                                                     playback.stop()
                                                     expandedKey = null
@@ -452,7 +547,7 @@ fun RecentsScreen(
                                                 painter = painterResource(R.drawable.ic_call),
                                                 contentDescription = "Call $displayName",
                                                 tint = GooglePhoneColors.CallGreen,
-                                                modifier = Modifier.size(18.dp),
+                                                modifier = Modifier.size(19.dp),
                                             )
                                         }
                                     }
@@ -464,6 +559,12 @@ fun RecentsScreen(
                                         recentCount = item.matchingCount,
                                         subtitle = if (item.showNumberSubtitle) item.formattedNumber else null,
                                         whatsAppEnabled = item.whatsAppEnabled,
+                                        recordingPath = recPath,
+                                        isRecordingPlaying = isPlaying,
+                                        onToggleRecording = recPath?.let { path -> { playback.toggle(path) } },
+                                        onShareRecording = recPath?.let { path ->
+                                            { ContactActions.shareRecording(context, path) }
+                                        },
                                         onShowAllRecents = {
                                             historyKey = item.key
                                             historyFallbackTitle = displayName
@@ -495,6 +596,25 @@ fun RecentsScreen(
                         }
                     }
                 }
+            }
+        }
+
+        val activePlayingPath = playback.playingPath
+        AnimatedVisibility(
+            visible = activePlayingPath != null && historyKey == null,
+            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(tween(180)),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 16.dp, end = 88.dp, bottom = 14.dp),
+        ) {
+            if (activePlayingPath != null) {
+                InlineRecordingPlayerBar(
+                    playingPath = activePlayingPath,
+                    isDark = isDark,
+                    playback = playback,
+                    onShare = { ContactActions.shareRecording(context, activePlayingPath) },
+                )
             }
         }
 
@@ -569,6 +689,7 @@ fun RecentsScreen(
                     onDial(dialEntry)
                 },
                 onDismiss = { clearHistory() },
+                photoUri = liveItem?.photoUri,
                 onVideoCall = onVideoCall?.let { videoDial ->
                     {
                         playback.stop()

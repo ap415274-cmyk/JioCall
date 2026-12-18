@@ -64,6 +64,7 @@ class App : Application() {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val engineLock = Any()
+    private val callsMutex = Mutex()
     @Volatile private var storeLoaded = false
     private var refreshJob: Job? = null
     private var serviceJob: Job? = null
@@ -146,7 +147,9 @@ class App : Application() {
             if (pausedForTest) return
             if (!engineStarted) {
                 engineStarted = true
-                engine.apply(accountsFlow.value, settingsFlow.value)
+                if (engine.call.value == null) {
+                    engine.apply(accountsFlow.value, settingsFlow.value)
+                }
             }
             ensureService && settingsFlow.value.backgroundService && accountsFlow.value.any { it.enabled }
         }
@@ -218,39 +221,43 @@ class App : Application() {
 
     fun refreshCalls() {
         scope.launch {
-            val loaded = store.loadCalls()
-            if (loaded != callsFlow.value) {
-                callsFlow.value = loaded
+            callsMutex.withLock {
+                val loaded = store.loadCalls()
+                if (loaded != callsFlow.value) {
+                    callsFlow.value = loaded
+                }
             }
         }
     }
 
     fun clearCalls() {
-        callsFlow.value = emptyList()
         CallService.clearMissedNotification(this)
         scope.launch {
-            store.clearCalls()
+            callsMutex.withLock {
+                store.clearCalls()
+                callsFlow.value = emptyList()
+            }
         }
     }
 
     fun deleteCall(id: String) {
-        callsFlow.value = callsFlow.value.filterNot { it.id == id }
         scope.launch {
-            callsFlow.value = store.deleteCall(id)
-            CallService.refreshMissedNotification(this@App)
+            callsMutex.withLock {
+                callsFlow.value = store.deleteCall(id)
+                CallService.refreshMissedNotification(this@App)
+            }
         }
     }
 
     /** Clears the missed-call badge and notification after Recents is opened or the user acts on it. */
     fun markMissedCallsSeen(sync: Boolean = false, onFinished: (() -> Unit)? = null) {
-        if (callsFlow.value.any { it.unread }) {
-            callsFlow.value = callsFlow.value.map { if (it.unread) it.copy(unread = false) else it }
-        }
         CallService.clearMissedNotification(this)
         scope.launch {
             try {
-                store.markMissedSeen(sync = sync)
-                CallService.refreshMissedNotification(this@App)
+                callsMutex.withLock {
+                    callsFlow.value = store.markMissedSeen(sync = sync)
+                    CallService.refreshMissedNotification(this@App)
+                }
             } finally {
                 onFinished?.invoke()
             }
@@ -476,10 +483,10 @@ class App : Application() {
         val status = engine.statuses.value[current.id]
         val sip5xx = status?.code in setOf(502, 503, 504)
         return@withLock runCatching {
-            val updated = performRenewal(current, provisioning, sip5xxFailed = sip5xx)
+            val outcome = performRenewal(current, provisioning, sip5xxFailed = sip5xx)
             if (sip5xx) engine.recycleIdleTransports()
-            saveAccount(updated)
-            updated
+            saveRenewal(current.id, outcome)
+                ?: throw JioException("This account was removed")
         }
     }
 
@@ -533,11 +540,11 @@ class App : Application() {
                 val sip5xx = status?.code in setOf(502, 503, 504) ||
                     (fromRegFailure && (status == null || status.state == RegState.REGISTERING))
                 try {
-                    val updated = performRenewal(account, provisioning, sip5xxFailed = sip5xx)
+                    val outcome = performRenewal(account, provisioning, sip5xxFailed = sip5xx)
                     if (sip5xx) {
                         engine.recycleIdleTransports()
                     }
-                    saveAccount(updated)
+                    saveRenewal(account.id, outcome)
                 } catch (refused: JioException) {
                     Log.w("JioCallApp", "Router credential renewal refused for ${account.title()}: ${refused.message}")
                     if (refused.status in 400..499) {
@@ -556,11 +563,18 @@ class App : Application() {
         }
     }
 
+    private data class RenewalOutcome(
+        val host: String,
+        val credentials: JioRouter.Credentials,
+        val mode: JioMode,
+        val expiresAt: Long?,
+    )
+
     private suspend fun performRenewal(
         account: Account,
         provisioning: Provisioning,
         sip5xxFailed: Boolean,
-    ): Account {
+    ): RenewalOutcome {
         val renewed = renewWithFallback(account, provisioning, sip5xxFailed)
         val completedAt = System.currentTimeMillis() / 1000
         lastRenewSuccessAt[account.id] = completedAt
@@ -571,14 +585,28 @@ class App : Application() {
         } else {
             lastPermanentRenewAt.remove(account.id)
         }
-        val updatedProvisioning = provisioning.copy(
-            router = renewed.host,
+        return RenewalOutcome(
+            host = renewed.host,
+            credentials = renewed.credentials,
             mode = renewed.mode,
-            autoRefresh = if (renewed.mode == JioMode.TEMPORARY) true else provisioning.autoRefresh,
             expiresAt = renewed.credentials.validity?.let { completedAt + it },
         )
-        return JioRouter.applyCredentials(account, renewed.credentials, renewed.host)
-            .copy(provisioning = updatedProvisioning)
+    }
+
+    /** Applies renewed credentials onto the latest account state; never resurrects a deleted account. */
+    private fun saveRenewal(accountId: Long, outcome: RenewalOutcome): Account? = synchronized(engineLock) {
+        val current = accountsFlow.value.firstOrNull { it.id == accountId } ?: return null
+        val prov = current.provisioning ?: return null
+        val updated = JioRouter.applyCredentials(current, outcome.credentials, outcome.host).copy(
+            provisioning = prov.copy(
+                router = outcome.host,
+                mode = outcome.mode,
+                autoRefresh = if (outcome.mode == JioMode.TEMPORARY) true else prov.autoRefresh,
+                expiresAt = outcome.expiresAt ?: prov.expiresAt,
+            ),
+        )
+        saveAccount(updated)
+        return updated
     }
 
     private data class RenewedCredentials(

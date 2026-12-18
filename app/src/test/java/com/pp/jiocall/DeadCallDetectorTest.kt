@@ -201,4 +201,24 @@ class DeadCallDetectorTest {
         assertFalse(detector.observe(7_000L, callActive = true, onHold = true, audioActive = true, videoActive = false, rxPackets = 0L, txPackets = 200L))
         assertFalse(detector.observe(13_000L, callActive = true, onHold = false, audioActive = true, videoActive = false, rxPackets = 5L, txPackets = 300L))
     }
+
+    @Test
+    fun `stream counter reset after re-invite rebaselines tx and rx stall detectors`() {
+        val txDetector = AudioTxStallDetector(stallLimitMs = 6_000L, recoveryCooldownMs = 10_000L)
+        assertFalse(txDetector.observe(1_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 398L))
+        // Media re-init resets PJSIP stream tx counter back to 0 and resumes at 50 pkts/2s.
+        assertFalse(txDetector.observe(3_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 0L))
+        assertFalse(txDetector.observe(5_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 50L))
+        assertFalse(txDetector.observe(7_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 150L))
+        assertFalse(txDetector.observe(9_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 250L))
+        // If TX genuinely stalls at 250 for 6s afterward, detector must still fire.
+        assertFalse(txDetector.observe(11_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 250L))
+        assertTrue(txDetector.observe(15_000L, callActive = true, onHold = false, muted = false, audioActive = true, txPackets = 250L))
+
+        val deadDetector = DeadCallDetector(silentLimitMs = 20_000L)
+        assertFalse(deadDetector.feed(1_000L, rxPackets = 500L, dropAtMs = 500L))
+        assertFalse(deadDetector.feed(3_000L, rxPackets = 10L, dropAtMs = 500L))
+        assertFalse(deadDetector.feed(15_000L, rxPackets = 20L, dropAtMs = 500L))
+        assertFalse(deadDetector.feed(22_000L, rxPackets = 30L, dropAtMs = 500L))
+    }
 }

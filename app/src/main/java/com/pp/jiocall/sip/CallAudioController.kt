@@ -138,7 +138,7 @@ internal class CallAudioController(
             val mode = am.mode
             mode != AudioManager.MODE_IN_COMMUNICATION && mode != AudioManager.MODE_NORMAL
         }.getOrDefault(false)
-        val needsReopen = pendingDeviceReopen || wasSystemMuted || wasClientSilenced || hardwareMicMutedObserved || modeInterrupted || lostAudioFocus
+        val needsReopen = pendingDeviceReopen || wasSystemMuted || wasClientSilenced || hardwareMicMutedObserved || modeInterrupted
         if (!stillPreempted) {
             wasClientSilenced = false
             hardwareMicMutedObserved = false
@@ -157,7 +157,7 @@ internal class CallAudioController(
     fun needsMicRecovery(): Boolean {
         if (released.get()) return false
         val systemMuted = runCatching { audioManager?.isMicrophoneMute == true }.getOrDefault(false)
-        return systemMuted || wasClientSilenced || hardwareMicMutedObserved || modeInterrupted || lostAudioFocus || pendingDeviceReopen
+        return systemMuted || wasClientSilenced || hardwareMicMutedObserved || modeInterrupted || pendingDeviceReopen
     }
 
     fun setSpeaker(speakerOn: Boolean) {
@@ -198,7 +198,7 @@ internal class CallAudioController(
                 return
             }
             val activeType = am.communicationDevice?.type
-            if (activeType != expectedType) return
+            if (activeType != expectedType && !isExternalCommDeviceType(activeType ?: -1)) return
         }
         val alreadyBoosted = if (speakerOn) boostedSpeakerVolume else boostedEarpieceVolume
         if (alreadyBoosted) return

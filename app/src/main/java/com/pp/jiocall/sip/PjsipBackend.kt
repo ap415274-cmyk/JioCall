@@ -111,6 +111,7 @@ internal object PjsipRuntime {
     @Volatile private var logWriter: LogWriter? = null
 
     private var tlsTransportId: Int = -1
+    private var tlsVerifiedTransportId: Int = -1
     private var tcpTransportId: Int = -1
     private var udpTransportId: Int = -1
     @Volatile var defaultCaptureDevId: Int = -1
@@ -228,13 +229,14 @@ internal object PjsipRuntime {
                 channelCount = 1L
                 noVad = true
                 sndUseSwClock = false
-                sndPlayLatency = 140L
-                sndRecLatency = 120L
-                // Pre-buffer ~2-3 frames (jbInit=60ms) so initial/mid-call Wi-Fi jitter and
-                // AudioTrack bursts do not drop to prefetch=0 and invoke PLC.
-                jbInit = 60
-                jbMinPre = 40
-                jbMaxPre = 160
+                sndPlayLatency = 100L
+                sndRecLatency = 100L
+                // Match RusTone / PJSIP adaptive jitter buffer defaults (prefetch=0): forcing a
+                // positive prefetch floor (e.g. jbMinPre=20..40, jbMaxPre=60..160) traps RX in
+                // JB_STATE_BUFFERING PLC lockouts after DTX pauses or minor bursts.
+                jbInit = -1
+                jbMinPre = -1
+                jbMaxPre = -1
                 jbMax = 400
             }
 
@@ -249,6 +251,9 @@ internal object PjsipRuntime {
 
             ep.libInit(epConfig)
 
+            // Local Jio routers have a self-signed certificate, so the transport
+            // used for private/local hosts trusts it. Public servers use a second
+            // TLS transport that verifies certificates against the system CA store.
             val tlsCfg = TransportConfig().apply {
                 port = 0L
                 tlsConfig.verifyServer = false
@@ -256,6 +261,16 @@ internal object PjsipRuntime {
             }
             tlsTransportId = runCatching {
                 ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, tlsCfg)
+            }.getOrDefault(-1)
+            tlsVerifiedTransportId = runCatching {
+                val caFile = context?.let { writeSystemCaBundle(it) } ?: return@runCatching -1
+                val verifiedCfg = TransportConfig().apply {
+                    port = 0L
+                    tlsConfig.caListFile = caFile.absolutePath
+                    tlsConfig.verifyServer = true
+                    tlsConfig.verifyClient = false
+                }
+                ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, verifiedCfg)
             }.getOrDefault(-1)
 
             val tcpCfg = TransportConfig().apply { port = 0L }
@@ -291,10 +306,62 @@ internal object PjsipRuntime {
             .getOrNull()
     }
 
-    fun transportIdFor(transport: Transport): Int = when (transport) {
-        Transport.TLS -> tlsTransportId
+    fun transportIdFor(transport: Transport, host: String = ""): Int = when (transport) {
+        Transport.TLS -> if (!isLocalHostName(host) && tlsVerifiedTransportId >= 0) {
+            tlsVerifiedTransportId
+        } else {
+            tlsTransportId
+        }
         Transport.TCP -> tcpTransportId
         Transport.UDP -> udpTransportId
+    }
+
+    private fun writeSystemCaBundle(context: Context): java.io.File? = runCatching {
+        val file = java.io.File(context.cacheDir, "system-ca.pem")
+        val maxAgeMs = 7L * 24 * 60 * 60 * 1000
+        if (file.exists() && file.length() > 0L &&
+            System.currentTimeMillis() - file.lastModified() < maxAgeMs
+        ) return@runCatching file
+        val store = java.security.KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+        val builder = StringBuilder()
+        for (alias in store.aliases()) {
+            val cert = store.getCertificate(alias) ?: continue
+            val encoded = android.util.Base64.encodeToString(cert.encoded, android.util.Base64.NO_WRAP)
+            builder.append("-----BEGIN CERTIFICATE-----\n")
+            for (chunk in encoded.chunked(64)) builder.append(chunk).append('\n')
+            builder.append("-----END CERTIFICATE-----\n")
+        }
+        if (builder.isEmpty()) return@runCatching null
+        file.writeText(builder.toString())
+        file
+    }.getOrNull()
+
+    private fun isLocalHostName(raw: String): Boolean {
+        if (raw.isBlank()) return false
+        var host = raw.trim()
+        val sipIdx = host.indexOf("sip:", ignoreCase = true)
+        if (sipIdx >= 0) host = host.substring(sipIdx + 4)
+        host = host.substringBefore(';').substringBefore('>').trim()
+        if (host.contains('@')) host = host.substringAfterLast('@')
+        if (host.startsWith("[")) {
+            host = host.substringAfter('[').substringBefore(']')
+        } else if (host.count { it == ':' } == 1) {
+            host = host.substringBefore(':')
+        }
+        val lower = host.lowercase(java.util.Locale.ROOT)
+        if (lower.isEmpty()) return false
+        if (lower == "localhost" || lower == "jiofiber.local.html" || lower.endsWith(".local")) return true
+        if (lower == "::1" || lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) return true
+        val parts = lower.split('.')
+        if (parts.size == 4) {
+            val nums = parts.map { it.toIntOrNull() ?: return false }
+            if (nums.any { it !in 0..255 }) return false
+            val a = nums[0]
+            val b = nums[1]
+            return a == 127 || a == 10 || (a == 192 && b == 168) ||
+                (a == 172 && b in 16..31) || (a == 169 && b == 254)
+        }
+        return false
     }
 
     /** A successful REGISTER proves the transport is usable again. */
@@ -794,8 +861,14 @@ internal class PjsipAccountSession(
         synchronized(lock) { pendingBuildKey = "" }
         keepAliveJob?.cancel()
         keepAliveJob = null
-        calls.values.toList().forEach { handle ->
-            runCatching { handle.hangupInternal(decline = false, reason = "Signed out") }
+        val handles = calls.values.toList()
+        if (handles.isNotEmpty()) {
+            // Never call into a PjCallHandle while holding the session monitor; run it later.
+            scope.launch {
+                handles.forEach { handle ->
+                    runCatching { handle.hangupInternal(decline = false, reason = "Signed out") }
+                }
+            }
         }
         val oldAcc = synchronized(lock) {
             pjAccount.also { pjAccount = null; accountReady = false }
@@ -860,8 +933,19 @@ internal class PjsipAccountSession(
 
         scope.launch {
             handle.prepareAudioSession()
+            // The user may hang up before audio setup finishes; never send the INVITE then.
+            if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED ||
+                calls[callId] != handle
+            ) {
+                return@launch
+            }
             PjsipRuntime.withEndpoint {
                 try {
+                    if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED ||
+                        calls[callId] != handle
+                    ) {
+                        return@withEndpoint
+                    }
                     val prm = CallOpParam(true).apply {
                         opt.audioCount = 1L
                         opt.videoCount = if (video) 1L else 0L
@@ -1028,13 +1112,13 @@ internal class PjsipAccountSession(
         }
     }
 
-    fun setHold(call: SipCall, hold: Boolean) {
+    fun setHold(call: SipCall, hold: Boolean, onResult: ((Boolean) -> Unit)? = null) {
         if (!call.answered || call.state == CallState.ENDED || call.state == CallState.FAILED) return
         val handle = calls[call.callId] ?: return
         call.onHold = hold
         call.state = if (hold) CallState.HELD else CallState.ACTIVE
         notifyCallUpdate(call)
-        handle.scheduleHoldTransition(hold)
+        handle.scheduleHoldTransition(hold, onResult)
     }
 
     fun setCamera(call: SipCall, on: Boolean) {
@@ -1086,32 +1170,88 @@ internal class PjsipAccountSession(
 
     fun startRecording(call: SipCall): File? {
         val handle = calls[call.callId] ?: return null
-        val file = CallRecorder.createRecordingFile(context, call.remoteNumber, call.outgoing)
+        val startedAt = if (call.startedAt > 0L) call.startedAt else System.currentTimeMillis()
+        val (gen, base, target) = synchronized(call.recordingFileLock) {
+            val g = call.recordingGen.incrementAndGet()
+            val existingBase = call.recordingBaseFile?.takeIf { it.exists() && it.length() > 44L }
+            val b: File
+            val t: File
+            if (existingBase != null) {
+                b = existingBase
+                t = CallRecorder.createSegmentFile(existingBase)
+            } else {
+                b = CallRecorder.createRecordingFile(
+                    context = context,
+                    remoteNumber = call.remoteNumber,
+                    remoteName = call.remoteName,
+                    outgoing = call.outgoing,
+                    timestampMs = startedAt,
+                )
+                call.recordingBaseFile = b
+                t = b
+            }
+            Triple(g, b, t)
+        }
+        val isAppendSegment = target.absolutePath != base.absolutePath
         call.recording = true
-        call.recordingPath = file.absolutePath
+        call.recordingPath = base.absolutePath
         notifyCallUpdate(call)
         scope.launch {
-            val ok = handle.startWavRecording(file)
-            if (!ok && call.recording) {
-                call.recording = false
-                call.recordingPath = ""
-                notifyCallUpdate(call)
+            handle.recordingOpMutex.withLock {
+                if (call.recordingGen.get() != gen || !call.recording ||
+                    calls[call.callId] == null || call.state == CallState.ENDED || call.state == CallState.FAILED
+                ) {
+                    return@withLock
+                }
+                val ok = handle.startWavRecording(target)
+                if (!ok && call.recordingGen.get() == gen && call.recording) {
+                    call.recording = false
+                    if (!isAppendSegment && (!base.exists() || base.length() <= 44L)) {
+                        call.recordingPath = ""
+                        call.recordingBaseFile = null
+                    }
+                    notifyCallUpdate(call)
+                }
             }
         }
-        return file
+        return base
     }
 
     fun stopRecording(call: SipCall): File? {
         val handle = calls[call.callId] ?: return null
-        val existing = call.recordingPath?.takeIf { it.isNotEmpty() }?.let { File(it) }
+        val existing = call.recordingBaseFile ?: call.recordingPath?.takeIf { it.isNotEmpty() }?.let { File(it) }
+        val gen = call.recordingGen.incrementAndGet()
         call.recording = false
         notifyCallUpdate(call)
         scope.launch {
-            val file = handle.stopWavRecording()
-            val resolved = if (file != null && file.exists() && file.length() > 44) file.absolutePath else ""
-            if (call.recordingPath != resolved) {
-                call.recordingPath = resolved
-                notifyCallUpdate(call)
+            handle.recordingOpMutex.withLock {
+                if (calls[call.callId] == null || call.state == CallState.ENDED || call.state == CallState.FAILED) {
+                    return@withLock
+                }
+                val stoppedFile = handle.stopWavRecording()
+                val resolvedPath = synchronized(call.recordingFileLock) {
+                    val base = call.recordingBaseFile
+                    val activeFile = when {
+                        base != null && stoppedFile != null && stoppedFile.absolutePath != base.absolutePath ->
+                            CallRecorder.appendWavSegment(base, stoppedFile)
+                        base != null && base.exists() && base.length() > 44L -> base
+                        else -> {
+                            if (stoppedFile != null && (!stoppedFile.exists() || stoppedFile.length() <= 44L)) {
+                                runCatching { stoppedFile.delete() }
+                            }
+                            null
+                        }
+                    }
+                    if (activeFile != null && activeFile.exists() && activeFile.length() > 44L) {
+                        activeFile.absolutePath
+                    } else {
+                        ""
+                    }
+                }
+                if (call.recordingGen.get() == gen && call.recordingPath != resolvedPath) {
+                    call.recordingPath = resolvedPath
+                    notifyCallUpdate(call)
+                }
             }
         }
         return existing
@@ -1175,7 +1315,10 @@ internal class PjsipAccountSession(
                         accCfg.sipConfig.proxies.add("sip:${formatHost(pHost)}:$pPort$trSuffix;lr")
                     }
                 }
-                val tid = PjsipRuntime.transportIdFor(cfgAccount.transport)
+                val tid = PjsipRuntime.transportIdFor(
+                    cfgAccount.transport,
+                    cfgAccount.proxies().firstOrNull() ?: cfgAccount.server,
+                )
                 if (tid >= 0) {
                     accCfg.sipConfig.transportId = tid
                 }
@@ -1231,11 +1374,15 @@ internal class PjsipAccountSession(
 
                 accCfg.mediaConfig.transportConfig.publicAddress = ""
                 accCfg.mediaConfig.transportConfig.boundAddress = ""
-                accCfg.mediaConfig.transportConfig.port = 52_000L
+                // Match RusTone / PJSIP default RTP port base (4000, outside Android's ephemeral range)
+                // instead of hardcoded 52000; match streamKa=false and lockCodec=true so IMS SBCs
+                // don't see unsolicited empty KA RTP packets or multi-codec ambiguity.
+                accCfg.mediaConfig.transportConfig.port = 4_000L
                 accCfg.mediaConfig.transportConfig.portRange = 200L
                 accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_DISABLED
-                accCfg.mediaConfig.streamKaEnabled = true
-                accCfg.mediaConfig.lockCodecEnabled = false
+                accCfg.mediaConfig.srtpSecureSignaling = 0
+                accCfg.mediaConfig.streamKaEnabled = false
+                accCfg.mediaConfig.lockCodecEnabled = true
 
                 val wrapper = InnerAccount()
                 synchronized(lock) {
@@ -1398,8 +1545,8 @@ internal class PjsipAccountSession(
                 )
 
                 if (cfg.dnd) {
+                    earlyCall.declinedByUser = true
                     handle.hangup(CallOpParam(true).apply { statusCode = pjsip_status_code.PJSIP_SC_BUSY_HERE })
-                    scope.launch { delay(400L); PjsipRuntime.withEndpoint { runCatching { handle.delete() } } }
                     return
                 }
                 if (cfg.forwarding && cfg.forwardingNumber.isNotBlank()) {
@@ -1415,6 +1562,7 @@ internal class PjsipAccountSession(
                         contactUri = fwdTarget
                         headers = SipHeaderVector(arrayOf(fwdHdr))
                     }
+                    earlyCall.declinedByUser = true
                     handle.answer(
                         CallOpParam(true).apply {
                             statusCode = pjsip_status_code.PJSIP_SC_MOVED_TEMPORARILY
@@ -1422,13 +1570,12 @@ internal class PjsipAccountSession(
                             txOption = fwdTx
                         },
                     )
-                    scope.launch { delay(400L); PjsipRuntime.withEndpoint { runCatching { handle.delete() } } }
                     return
                 }
                 val hasAnswered = calls.values.any { it.sipCall.answered }
                 if (hasAnswered && !cfg.callWaiting) {
+                    earlyCall.declinedByUser = true
                     handle.hangup(CallOpParam(true).apply { statusCode = pjsip_status_code.PJSIP_SC_BUSY_HERE })
-                    scope.launch { delay(400L); PjsipRuntime.withEndpoint { runCatching { handle.delete() } } }
                     return
                 }
 
@@ -1506,6 +1653,7 @@ internal class PjsipAccountSession(
         private var audioController: CallAudioController? = null
         @Volatile private var recorder: AudioMediaRecorder? = null
         @Volatile private var recordingFile: File? = null
+        internal val recordingOpMutex = Mutex()
         @Volatile private var mediaConnected = false
         @Volatile var localCameraPaused = false
         @Volatile private var peerUpgradedVideo = false
@@ -1514,6 +1662,7 @@ internal class PjsipAccountSession(
         @Volatile private var remoteContactHasVideo = false
         @Volatile private var initial200OkHadSdp = false
         @Volatile private var initial200OkHasActiveVideo = false
+        @Volatile private var initial200OkRejectedVideo = false
         @Volatile private var directVideoRecoveryAttempted = false
         @Volatile private var directVideoRecoveryInFlight = false
         private val cameraMutex = Mutex()
@@ -1524,12 +1673,13 @@ internal class PjsipAccountSession(
         private val holdLock = Any()
         private var holdJob: Job? = null
         @Volatile private var lastReopenAtMs: Long = 0L
+        @Volatile private var speakerOnlyMode = false
         @Volatile private var mediaStallWatchdog: Job? = null
         val isRecording: Boolean get() = recorder != null
 
         fun tryMarkAnswering(): Boolean = answerRequested.compareAndSet(false, true)
 
-        fun scheduleHoldTransition(hold: Boolean) {
+        fun scheduleHoldTransition(hold: Boolean, onResult: ((Boolean) -> Unit)? = null) {
             synchronized(holdLock) {
                 holdJob?.cancel()
                 val job = scope.launch {
@@ -1538,6 +1688,7 @@ internal class PjsipAccountSession(
                         prepareAudioSession()
                     }
                     var lastErr: Throwable? = null
+                    var applied = false
                     for (attempt in 0..4) {
                         if (calls[sipCall.callId] == null || sipCall.onHold != hold ||
                             sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED
@@ -1568,6 +1719,7 @@ internal class PjsipAccountSession(
                             }
                         } ?: false
                         if (ok) {
+                            applied = true
                             lastErr = null
                             break
                         }
@@ -1592,7 +1744,11 @@ internal class PjsipAccountSession(
                                 applyMuteAndSpeaker()
                             }
                         }
-                    } else if (!hold && sipCall.onHold == false &&
+                        runCatching { onResult?.invoke(false) }
+                    } else if (applied) {
+                        runCatching { onResult?.invoke(true) }
+                    }
+                    if (!hold && sipCall.onHold == false &&
                         sipCall.state != CallState.ENDED && sipCall.state != CallState.FAILED
                     ) {
                         // Ensure playback and capture re-attach even if remote re-INVITE kept SDP identical.
@@ -1656,7 +1812,9 @@ internal class PjsipAccountSession(
                         sipCall.state = CallState.RINGING
                         notifyCallUpdate(sipCall)
                     }
-                    connectMedia(stopRingback = true)
+                    if (sipCall.outgoing || sipCall.answered || sipCall.answering) {
+                        connectMedia(stopRingback = true)
+                    }
                 }
                 pjsip_inv_state.PJSIP_INV_STATE_CONNECTING -> {
                     ToneGenerator.stopRingback()
@@ -1688,8 +1846,9 @@ internal class PjsipAccountSession(
                         !directVideoRecoveryAttempted &&
                         !sipCall.declinedByUser
                     ) {
-                        val shouldRecover = (!initial200OkHadSdp && earlyVideoDroppedBeforeConfirm) ||
-                            (remoteContactHasVideo && !initial200OkHasActiveVideo)
+                        val shouldRecover = !initial200OkRejectedVideo &&
+                            ((!initial200OkHadSdp && earlyVideoDroppedBeforeConfirm) ||
+                                (remoteContactHasVideo && !initial200OkHasActiveVideo))
                         if (shouldRecover) {
                             directVideoRecoveryAttempted = true
                             directVideoRecoveryInFlight = true
@@ -1727,7 +1886,12 @@ internal class PjsipAccountSession(
                     } else {
                         CallState.ENDED
                     }
-                    markEnded(targetState, endReason)
+                    // Do not block this PJSIP callback thread (it holds PJSUA_LOCK)
+                    // while waiting for recordingOpMutex: a recording start/stop can
+                    // hold that mutex and wait for PJSUA_LOCK. Run markEnded off the
+                    // callback thread so the lock order is always
+                    // recordingOpMutex -> PJSUA_LOCK.
+                    scope.launch { markEnded(targetState, endReason) }
                 }
             }
         }
@@ -1752,7 +1916,9 @@ internal class PjsipAccountSession(
                 }
                 if (cseqMethod.equals("INVITE", ignoreCase = true) && status in 200..299) {
                     initial200OkHadSdp = body.isNotBlank()
-                    initial200OkHasActiveVideo = body.isNotBlank() && hasActiveVideoOffer(body)
+                    val parsed200 = if (body.isNotBlank()) Sdp.parseVideo(body) else null
+                    initial200OkHasActiveVideo = parsed200?.usable == true
+                    initial200OkRejectedVideo = parsed200 != null && !parsed200.usable
                 }
             } else if (directVideoRecoveryInFlight && cseqMethod.equals("INVITE", ignoreCase = true) && status >= 200) {
                 val rejectedRecovery = status !in 200..299 || (body.isNotBlank() && !hasActiveVideoOffer(body))
@@ -1864,7 +2030,7 @@ internal class PjsipAccountSession(
                 }
             }
             syncVideoMediaLocked(ci)
-            if (hasRemoteActive && !sipCall.onHold) {
+            if (hasRemoteActive && !sipCall.onHold && (sipCall.outgoing || sipCall.answered || sipCall.answering)) {
                 if (audioController != null) {
                     connectMedia(stopRingback = sipCall.answered)
                 } else {
@@ -1883,33 +2049,48 @@ internal class PjsipAccountSession(
                 scope.launch { recoverMicAfterExternalInterruption(forceReopen) }
             }
 
-        @Synchronized
         fun prepareAudioSession() {
             if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return
-            val existing = audioController
+            val existing = synchronized(this) { audioController }
             if (existing != null) {
                 existing.ensureMicReady(currentSpeaker)
                 return
             }
+            // Wait for the foreground service and audio HAL outside the call monitor.
             CallService.awaitMicrophoneForeground(context)
-            createAudioController().also {
-                audioController = it
-                it.acquireSession(currentSpeaker)
+            val controller = createAudioController()
+            val use = synchronized(this) {
+                if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED || audioController != null) {
+                    false
+                } else {
+                    audioController = controller
+                    true
+                }
             }
+            if (use) controller.acquireSession(currentSpeaker) else runCatching { controller.release() }
         }
 
-        @Synchronized
         private fun ensureAudioControllerReady(): Boolean {
             if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return false
-            val existing = audioController
+            val existing = synchronized(this) { audioController }
             if (existing != null) {
                 return existing.ensureMicReady(currentSpeaker)
             }
             CallService.awaitMicrophoneForeground(context)
-            createAudioController().also {
-                audioController = it
-                it.acquireSession(currentSpeaker)
+            val controller = createAudioController()
+            val use = synchronized(this) {
+                if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED || audioController != null) {
+                    false
+                } else {
+                    audioController = controller
+                    true
+                }
             }
+            if (use) {
+                controller.acquireSession(currentSpeaker)
+                return controller.ensureMicReady(currentSpeaker)
+            }
+            runCatching { controller.release() }
             return false
         }
 
@@ -1931,6 +2112,34 @@ internal class PjsipAccountSession(
             return null
         }
 
+        private fun ensurePlaybackSoundDeviceLocked(adm: org.pjsip.pjsua2.AudDevManager) {
+            if (adm.sndIsActive() && runCatching { adm.playbackDevMedia }.getOrNull() != null) return
+            val rawCap = runCatching { adm.captureDev }.getOrDefault(-1)
+            val rawPlay = runCatching { adm.playbackDev }.getOrDefault(-2)
+            val targetCap = if (rawCap >= -1) rawCap else -1
+            val targetPlay = if (rawPlay == -2 || rawPlay >= 0) rawPlay else -2
+            runCatching { adm.setSndDevMode(org.pjsip.pjsua2.pjsua_snd_dev_mode.PJSUA_SND_DEV_NO_IMMEDIATE_OPEN.toLong()) }
+            runCatching { adm.setCaptureDev(targetCap) }
+            runCatching { adm.setPlaybackDev(targetPlay) }
+            runCatching { adm.setSndDevMode(0L) }
+            if (!adm.sndIsActive()) {
+                // Match RusTone audio::open(): if capture fails to initialize on Android HAL,
+                // open playback in speaker-only mode so remote audio still plays.
+                Log.w("JioCall", "PJSIP full-duplex audio device inactive; falling back to PJSUA_SND_DEV_SPEAKER_ONLY")
+                runCatching {
+                    adm.setSndDevMode(org.pjsip.pjsua2.pjsua_snd_dev_mode.PJSUA_SND_DEV_SPEAKER_ONLY.toLong())
+                }
+                speakerOnlyMode = true
+            } else {
+                speakerOnlyMode = false
+            }
+        }
+
+        private fun isPortTransmitting(src: AudioMedia, dstPortId: Int): Boolean = runCatching {
+            val listeners = src.portInfo.listeners
+            (0 until listeners.size).any { i -> listeners[i] == dstPortId }
+        }.getOrDefault(false)
+
         @Synchronized
         fun connectMedia(stopRingback: Boolean): Boolean {
             if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED || sipCall.onHold) return false
@@ -1949,8 +2158,20 @@ internal class PjsipAccountSession(
             }
 
             val adm = ep.audDevManager()
+            ensurePlaybackSoundDeviceLocked(adm)
             val capDev = runCatching { adm.captureDevMedia }.getOrNull()
             val playDev = runCatching { adm.playbackDevMedia }.getOrNull()
+            val rxBridged = playDev != null && isPortTransmitting(callAud, playDev.portId)
+            val txBridged = sipCall.muted || (capDev != null && isPortTransmitting(capDev, callAud.portId))
+            if (mediaConnected &&
+                rxBridged &&
+                txBridged &&
+                adm.sndIsActive() &&
+                (micTransmitting || sipCall.muted) &&
+                !ctrl.needsMicRecovery()
+            ) {
+                return true
+            }
 
             Log.i(
                 "JioCall",
@@ -2015,6 +2236,15 @@ internal class PjsipAccountSession(
             runCatching { adm.setCaptureDev(targetCap) }
             runCatching { adm.setPlaybackDev(targetPlay) }
             runCatching { adm.setSndDevMode(0L) }
+            if (!adm.sndIsActive()) {
+                Log.w("JioCall", "PJSIP reopen full-duplex inactive; falling back to PJSUA_SND_DEV_SPEAKER_ONLY")
+                runCatching {
+                    adm.setSndDevMode(org.pjsip.pjsua2.pjsua_snd_dev_mode.PJSUA_SND_DEV_SPEAKER_ONLY.toLong())
+                }
+                speakerOnlyMode = true
+            } else {
+                speakerOnlyMode = false
+            }
             lastReopenAtMs = System.currentTimeMillis()
             audioController?.consumePendingDeviceReopen()
             val reopenedCap = runCatching { adm.captureDev }.getOrNull()
@@ -2118,9 +2348,14 @@ internal class PjsipAccountSession(
         fun setSpeakerRoute(speaker: Boolean) {
             val ctrl = synchronized(this) {
                 if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return
-                audioController ?: createAudioController().also {
-                    audioController = it
-                    it.acquireSession(speaker)
+                audioController ?: run {
+                    // Do not race with dial()/answer()'s prepareAudioSession() before media exists.
+                    if (!sipCall.outgoing && !sipCall.answered && !sipCall.answering) return
+                    if (!mediaConnected) return
+                    createAudioController().also {
+                        audioController = it
+                        it.acquireSession(speaker)
+                    }
                 }
             }
             ctrl.setSpeaker(speaker)
@@ -2129,6 +2364,7 @@ internal class PjsipAccountSession(
                     if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED || sipCall.onHold) {
                         return@withEndpoint
                     }
+                    if (!mediaConnected && findCallAudioMedia() == null) return@withEndpoint
                     val adm = ep.audDevManager()
                     if (!sipCall.muted && (!adm.sndIsActive() || !mediaConnected || !micTransmitting)) {
                         reopenSoundDeviceLocked(ep)
@@ -2152,8 +2388,17 @@ internal class PjsipAccountSession(
             if (recorder != null) return true
             return PjsipRuntime.withEndpoint { ep ->
                 val callAud = findCallAudioMedia() ?: return@withEndpoint false
+                output.parentFile?.mkdirs()
                 val rec = AudioMediaRecorder()
-                rec.createRecorder(output.absolutePath)
+                val created = runCatching {
+                    rec.createRecorder(output.absolutePath)
+                    true
+                }.getOrElse { err ->
+                    Log.w("JioCall", "Failed to open WAV recorder at ${output.absolutePath}: ${err.message}")
+                    runCatching { rec.delete() }
+                    false
+                }
+                if (!created) return@withEndpoint false
                 callAud.startTransmit(rec)
                 runCatching { ep.audDevManager().captureDevMedia?.startTransmit(rec) }
                 recorder = rec
@@ -2349,7 +2594,10 @@ internal class PjsipAccountSession(
                             }
                         }
                     } else if (sipCall.state == CallState.ACTIVE && !sipCall.onHold && !sipCall.muted && probe?.first == true) {
-                        val micNeedsRecovery = !micTransmitting || audioController?.needsMicRecovery() == true
+                        // In speaker-only fallback there is no capture device to recover;
+                        // retrying every 2 s would only spin and keep TX muted.
+                        val micNeedsRecovery = !speakerOnlyMode &&
+                            (!micTransmitting || audioController?.needsMicRecovery() == true)
                         if (micNeedsRecovery) {
                             Log.w(
                                 "JioCall",
@@ -2435,8 +2683,19 @@ internal class PjsipAccountSession(
             markEnded(CallState.ENDED, reason)
         }
 
-        @Synchronized
         fun markEnded(targetState: CallState, reason: String) {
+            // Take the recording mutex before the handle monitor (same order as
+            // startRecording/stopRecording) so finalizing cannot race a stop/start.
+            kotlinx.coroutines.runBlocking {
+                recordingOpMutex.withLock {
+                    synchronized(this) {
+                        markEndedLocked(targetState, reason)
+                    }
+                }
+            }
+        }
+
+        private fun markEndedLocked(targetState: CallState, reason: String) {
             if (sipCall.state == CallState.ENDED || sipCall.state == CallState.FAILED) return
             mediaStallWatchdog?.cancel()
             mediaStallWatchdog = null
@@ -2445,10 +2704,20 @@ internal class PjsipAccountSession(
             sipCall.state = targetState
             sipCall.endedAt = System.currentTimeMillis()
             if (sipCall.error == null) sipCall.error = reason
-            if (sipCall.recording) {
-                val f = stopWavRecording()
-                sipCall.recording = false
-                sipCall.recordingPath = if (f != null && f.exists() && f.length() > 44) f.absolutePath else ""
+            val stoppedFile = if (sipCall.recording || isRecording) stopWavRecording() else null
+            sipCall.recording = false
+            val base = sipCall.recordingBaseFile
+            if (base != null || stoppedFile != null) {
+                sipCall.recordingPath = synchronized(sipCall.recordingFileLock) {
+                    val merged = when {
+                        base != null && stoppedFile != null && stoppedFile.absolutePath != base.absolutePath ->
+                            CallRecorder.appendWavSegment(base, stoppedFile)
+                        base != null && base.exists() && base.length() > 44L -> base
+                        else -> stoppedFile
+                    }
+                    CallRecorder.finalizeRecordingFile(context, merged)
+                }
+                sipCall.recordingBaseFile = null
             }
             val playBusyEnd = !sipCall.answered && sipCall.outgoing &&
                 (sipCall.failureCode == 486 || sipCall.failureCode == 600 || sipCall.failureCode == 480)
@@ -2471,7 +2740,8 @@ internal class PjsipAccountSession(
             }
             if (pendingReconnectAfterCall && !hasLiveCall() && account.enabled) {
                 pendingReconnectAfterCall = false
-                start()
+                // Run outside the call/handle locks so session and call locks cannot deadlock.
+                scope.launch { start() }
             }
         }
 

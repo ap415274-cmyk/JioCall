@@ -31,6 +31,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -43,8 +44,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -73,6 +76,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -158,10 +162,6 @@ fun CallScreen(
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
 
-    BackHandler(enabled = showKeypad) {
-        showKeypad = false
-    }
-
     val formattedNumber = remember(call.number) {
         PhoneUtils.formatForDisplay(call.number).ifEmpty { call.number }
     }
@@ -197,6 +197,11 @@ fun CallScreen(
             onSwapCalls = onSwapCalls,
         )
         return
+    }
+
+    // Register only for the audio/video panel, not while VideoCallScreen (which has its own handler) is shown.
+    BackHandler(enabled = showKeypad) {
+        showKeypad = false
     }
 
     val callerSeedColor = remember(callerDisplayName) { GooglePhoneColors.getAvatarColor(callerDisplayName) }
@@ -314,22 +319,34 @@ fun CallScreen(
             },
     ) {
         // --- 1. Main In-Call Content ---
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+                .navigationBarsPadding(),
         ) {
-            // Top Bar: Minimize button + Account Pill
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            val compact = maxHeight < 755.dp || LocalDensity.current.fontScale > 1.15f
+            val veryCompact = maxHeight < 580.dp
+            val scrollState = rememberScrollState()
+
+            Column(
+                modifier = (if (veryCompact) {
+                    Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                } else {
+                    Modifier.fillMaxSize()
+                }).padding(horizontal = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                // Top Bar: Minimize button + Account Pill
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(if (compact) 44.dp else 52.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
                 if (onMinimize != null && !isIncomingRinging && call.state != CallState.ENDED && call.state != CallState.FAILED) {
                     Box(
                         modifier = Modifier
@@ -453,11 +470,20 @@ fun CallScreen(
 
             // Content sits lower on a ringing screen so the caller block and the answer
             // handles are not separated by a dead band of empty gradient.
-            Spacer(Modifier.weight(if (isIncomingRinging) 0.56f else 0.48f))
+            if (veryCompact) {
+                Spacer(Modifier.height(10.dp))
+            } else {
+                Spacer(Modifier.weight(if (isIncomingRinging) 0.56f else 0.48f))
+            }
 
             // Contact Avatar with dynamic caller aura + live state breathing halo
+            val haloContainerSize = when {
+                veryCompact -> 108.dp
+                compact -> if (isIncomingRinging) 134.dp else 124.dp
+                else -> if (isIncomingRinging) 168.dp else 152.dp
+            }
             Box(
-                modifier = Modifier.size(if (isIncomingRinging) 168.dp else 152.dp),
+                modifier = Modifier.size(haloContainerSize),
                 contentAlignment = Alignment.Center,
             ) {
                 if (isIncomingRinging) {
@@ -510,7 +536,11 @@ fun CallScreen(
                     }
                 }
 
-                val avatarSize = if (isIncomingRinging) 114.dp else 108.dp
+                val avatarSize = when {
+                    veryCompact -> 80.dp
+                    compact -> if (isIncomingRinging) 96.dp else 88.dp
+                    else -> if (isIncomingRinging) 114.dp else 108.dp
+                }
                 val ringColor = when {
                     isIncomingRinging -> Color(0x9934D399)
                     call.recording -> Color(0xAAEF4444)
@@ -533,12 +563,15 @@ fun CallScreen(
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(if (compact) 10.dp else 14.dp))
 
             // Caller Name
             Text(
                 text = callerDisplayName,
-                fontSize = if (isIncomingRinging) 31.sp else 29.sp,
+                fontSize = when {
+                    compact -> if (isIncomingRinging) 27.sp else 25.sp
+                    else -> if (isIncomingRinging) 31.sp else 29.sp
+                },
                 fontWeight = if (isIncomingRinging) FontWeight.Bold else FontWeight.SemiBold,
                 letterSpacing = (-0.3).sp,
                 color = Color.White,
@@ -548,17 +581,22 @@ fun CallScreen(
             )
 
             // Phone Number (if different from name)
-            if (call.name.isNotEmpty() && formattedNumber.isNotEmpty()) {
-                Spacer(Modifier.height(4.dp))
+            if (call.name.isNotBlank() &&
+                formattedNumber.isNotBlank() &&
+                !call.name.trim().equals(formattedNumber.trim(), ignoreCase = true)
+            ) {
+                Spacer(Modifier.height(3.dp))
                 Text(
                     text = formattedNumber,
-                    fontSize = 15.sp,
+                    fontSize = if (compact) 14.sp else 15.sp,
                     color = Color(0xFFCBD5E1),
                     textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(if (compact) 8.dp else 10.dp))
 
             // Call Status / 1Hz Isolated Elapsed Timer + Codec Badge Row
             CallStatusRow(
@@ -569,7 +607,7 @@ fun CallScreen(
             )
 
             if (secondaryCall != null) {
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(if (compact) 10.dp else 14.dp))
                 SecondaryCallBanner(
                     other = secondaryCall,
                     onAnswerWaiting = onAnswerWaiting,
@@ -578,12 +616,16 @@ fun CallScreen(
                 )
             }
 
-            Spacer(Modifier.weight(if (isIncomingRinging) 0.44f else 0.52f))
+            if (veryCompact) {
+                Spacer(Modifier.height(12.dp))
+            } else {
+                Spacer(Modifier.weight(if (isIncomingRinging) 0.44f else 0.52f))
+            }
 
             if (isCallActive && !call.videoActive) {
                 Row(
                     modifier = Modifier
-                        .padding(bottom = 12.dp)
+                        .padding(bottom = if (compact) 8.dp else 12.dp)
                         .clip(RoundedCornerShape(22.dp))
                         .background(lerp(Color(0xAA0C1220), dynamicTheme.accent, 0.10f))
                         .border(1.dp, lerp(Color(0x2EFFFFFF), dynamicTheme.accent, 0.36f), RoundedCornerShape(22.dp))
@@ -591,7 +633,7 @@ fun CallScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onToggleCamera()
                         }
-                        .padding(horizontal = 18.dp, vertical = 9.dp),
+                        .padding(horizontal = 16.dp, vertical = if (compact) 7.dp else 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
@@ -694,6 +736,7 @@ fun CallScreen(
                         call = call,
                         speakerOn = speakerOn,
                         accentColor = dynamicTheme.accent,
+                        compact = compact,
                         onMute = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onMute()
@@ -718,7 +761,7 @@ fun CallScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             onHangup()
                         },
-                        modifier = Modifier.padding(bottom = 16.dp),
+                        modifier = Modifier.padding(bottom = if (compact) 10.dp else 16.dp),
                     )
                 } else {
                     Box(
@@ -774,6 +817,7 @@ fun CallScreen(
                         modifier = Modifier.padding(bottom = 18.dp),
                     )
                 }
+            }
             }
         }
 
@@ -1095,6 +1139,7 @@ private fun CallControlsGlassPanel(
     call: CallSnapshot,
     speakerOn: Boolean,
     accentColor: Color,
+    compact: Boolean = false,
     onMute: () -> Unit,
     onKeypad: () -> Unit,
     onSpeaker: () -> Unit,
@@ -1122,6 +1167,8 @@ private fun CallControlsGlassPanel(
         )
     }
     val panelShape = remember { RoundedCornerShape(34.dp) }
+    val actionSize = if (compact) 52.dp else 58.dp
+    val actionIconSize = if (compact) 23.dp else 25.dp
 
     Box(
         modifier = modifier
@@ -1129,7 +1176,7 @@ private fun CallControlsGlassPanel(
             .clip(panelShape)
             .background(glassFill)
             .border(1.dp, glassBorder, panelShape)
-            .padding(horizontal = 16.dp, vertical = 22.dp),
+            .padding(horizontal = 16.dp, vertical = if (compact) 16.dp else 22.dp),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -1144,12 +1191,16 @@ private fun CallControlsGlassPanel(
                     icon = painterResource(if (call.muted) R.drawable.ic_mic_off else R.drawable.ic_mic),
                     label = if (call.muted) "Muted" else "Mute",
                     active = call.muted,
+                    buttonSize = actionSize,
+                    iconSize = actionIconSize,
                     onClick = onMute,
                 )
                 CallActionButton(
                     icon = painterResource(R.drawable.ic_dialpad),
                     label = "Keypad",
                     active = false,
+                    buttonSize = actionSize,
+                    iconSize = actionIconSize,
                     onClick = onKeypad,
                 )
                 CallActionButton(
@@ -1158,11 +1209,13 @@ private fun CallControlsGlassPanel(
                     active = speakerOn,
                     activeColor = Color(0xFF93C5FD),
                     activeContentColor = Color(0xFF0A1E3D),
+                    buttonSize = actionSize,
+                    iconSize = actionIconSize,
                     onClick = onSpeaker,
                 )
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(if (compact) 12.dp else 16.dp))
 
             // Row 2: Hold | Record
             Row(
@@ -1176,6 +1229,8 @@ private fun CallControlsGlassPanel(
                     enabled = call.answered,
                     activeColor = Color(0xFFFDE68A),
                     activeContentColor = Color(0xFF451A03),
+                    buttonSize = actionSize,
+                    iconSize = actionIconSize,
                     onClick = onHold,
                 )
                 CallActionButton(
@@ -1185,18 +1240,20 @@ private fun CallControlsGlassPanel(
                     enabled = call.answered,
                     activeColor = Color(0xFFD93025),
                     activeContentColor = Color.White,
+                    buttonSize = actionSize,
+                    iconSize = actionIconSize,
                     onClick = onRecord,
                 )
             }
 
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(if (compact) 14.dp else 22.dp))
 
             CallFabButton(
                 icon = painterResource(R.drawable.ic_call_end),
                 backgroundColor = Color(0xFFE53935),
                 contentDescription = "End Call",
-                size = 70.dp,
-                iconSize = 32.dp,
+                size = if (compact) 64.dp else 70.dp,
+                iconSize = if (compact) 29.dp else 32.dp,
                 onClick = onHangup,
             )
         }
@@ -1214,6 +1271,8 @@ private fun CallActionButton(
     enabled: Boolean = true,
     activeColor: Color = Color(0xFFF1F5F9),
     activeContentColor: Color = Color(0xFF0F172A),
+    buttonSize: androidx.compose.ui.unit.Dp = 58.dp,
+    iconSize: androidx.compose.ui.unit.Dp = 25.dp,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
@@ -1240,7 +1299,7 @@ private fun CallActionButton(
     ) {
         Box(
             modifier = Modifier
-                .size(58.dp)
+                .size(buttonSize)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
@@ -1271,7 +1330,7 @@ private fun CallActionButton(
                 painter = icon,
                 contentDescription = label,
                 tint = iconColor,
-                modifier = Modifier.size(25.dp),
+                modifier = Modifier.size(iconSize),
             )
         }
         Spacer(Modifier.height(7.dp))

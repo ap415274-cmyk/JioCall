@@ -39,6 +39,9 @@ class SipCall internal constructor(
     var onHold: Boolean = false
     var recording: Boolean = false
     var recordingPath: String? = null
+    internal var recordingBaseFile: java.io.File? = null
+    internal val recordingFileLock = Any()
+    internal val recordingGen = java.util.concurrent.atomic.AtomicLong(0L)
     var startedAt: Long = 0L
     var endedAt: Long = 0L
     var error: String? = null
@@ -59,7 +62,9 @@ class SipCall internal constructor(
     internal var branch: String = ""
     internal var media: RtpAudio? = null
     internal var pendingInvite: SipMessage? = null
-    internal var latestRemoteSdp: String? = null
+    @Volatile internal var latestRemoteSdp: String? = null
+    /** Bumped whenever a newer remote SDP is stored; stale media coroutines compare it. */
+    @Volatile internal var sdpEpoch: Long = 0L
     internal var lastInvite: String? = null
     internal var authChallenge: Digest.Challenge? = null
     internal var authChallengeIsProxy: Boolean = false
@@ -957,9 +962,9 @@ class SipAccount(
     }
 
     /** Re-INVITE with `a=sendonly` (or back to `a=sendrecv`). */
-    fun setHold(call: SipCall, hold: Boolean) {
+    fun setHold(call: SipCall, hold: Boolean, onResult: ((Boolean) -> Unit)? = null) {
         pjsip?.let {
-            it.setHold(call, hold)
+            it.setHold(call, hold, onResult)
             return
         }
         if (!call.answered) return
@@ -970,6 +975,7 @@ class SipAccount(
             call.state = if (hold) CallState.HELD else CallState.ACTIVE
         }
         notify(call)
+        runCatching { onResult?.invoke(true) }
         scope.launch(Dispatchers.IO) {
             val request = synchronized(call) {
                 val media = call.media ?: return@launch
@@ -1039,8 +1045,9 @@ class SipAccount(
     }
 
     /** Starts (or retargets) the call's video against the peer's current video SDP. */
-    private fun startVideo(call: SipCall, remote: Sdp.VideoRemote?) {
+    private fun startVideo(call: SipCall, remote: Sdp.VideoRemote?, expectedEpoch: Long? = null) {
         if (call.state == CallState.ENDED || call.state == CallState.FAILED) return
+        if (expectedEpoch != null && call.sdpEpoch != expectedEpoch) return
         if (remote != null) {
             call.videoLinePresent = true
             if (remote.usable) {
@@ -1312,26 +1319,53 @@ class SipAccount(
     fun startRecording(call: SipCall): File? {
         pjsip?.let { return it.startRecording(call) }
         val media = call.media ?: return null
-        val file = CallRecorder.createRecordingFile(context, call.remoteNumber, call.outgoing)
-        media.startRecording(file)
+        val startedAt = if (call.startedAt > 0L) call.startedAt else System.currentTimeMillis()
+        val target = synchronized(call.recordingFileLock) {
+            call.recordingGen.incrementAndGet()
+            val existingBase = call.recordingBaseFile?.takeIf { it.exists() && it.length() > 44L }
+            if (existingBase != null) {
+                CallRecorder.createSegmentFile(existingBase)
+            } else {
+                CallRecorder.createRecordingFile(
+                    context = context,
+                    remoteNumber = call.remoteNumber,
+                    remoteName = call.remoteName,
+                    outgoing = call.outgoing,
+                    timestampMs = startedAt,
+                ).also { call.recordingBaseFile = it }
+            }
+        }
+        val base = call.recordingBaseFile ?: target
+        media.startRecording(target)
         call.recording = true
-        call.recordingPath = file.absolutePath
+        call.recordingPath = base.absolutePath
         notify(call)
-        return file
+        return base
     }
 
     fun stopRecording(call: SipCall): File? {
         pjsip?.let { return it.stopRecording(call) }
         val media = call.media ?: return null
-        val file = media.stopRecording()
+        call.recordingGen.incrementAndGet()
+        val stoppedFile = media.stopRecording()
         call.recording = false
-        call.recordingPath = if (file != null && file.exists() && file.length() > 44) {
-            file.absolutePath
-        } else {
-            ""
+        val base = synchronized(call.recordingFileLock) {
+            val baseFile = call.recordingBaseFile
+            when {
+                baseFile != null && stoppedFile != null && stoppedFile.absolutePath != baseFile.absolutePath ->
+                    CallRecorder.appendWavSegment(baseFile, stoppedFile)
+                baseFile != null && baseFile.exists() && baseFile.length() > 44L -> baseFile
+                else -> {
+                    if (stoppedFile != null && (!stoppedFile.exists() || stoppedFile.length() <= 44L)) {
+                        runCatching { stoppedFile.delete() }
+                    }
+                    null
+                }
+            }
         }
+        call.recordingPath = base?.absolutePath ?: ""
         notify(call)
-        return file
+        return base
     }
 
     fun toggleRecording(call: SipCall): Boolean {
@@ -1978,6 +2012,14 @@ class SipAccount(
                         if (settings().autoRecord && !call.recording) {
                             startRecording(call)
                         }
+                        // Check the 200 OK synchronously: a peer that answered m=video 0
+                        // rejected video, and a recovery re-INVITE must not be sent.
+                        val remoteVideo200 = if (message.body.isNotBlank()) Sdp.parseVideo(message.body) else null
+                        if (remoteVideo200 != null && !remoteVideo200.usable) {
+                            call.videoRefused = true
+                            call.wantVideo = false
+                            call.cameraOn = false
+                        }
                         notify(call)
                         val recoverDirectVideo = call.outgoing &&
                             call.offerVideoInInvite &&
@@ -2220,7 +2262,7 @@ class SipAccount(
             reply(message, 200, "OK", call.localTag, offerBody, "application/sdp", sessionExpires = message.header("Session-Expires"))
             return
         }
-        call.latestRemoteSdp = message.body
+        val sdpEpoch = applyRemoteSdp(call, message.body)
         val offer = Sdp.parse(message.body)
         if (offer == null) {
             reply(message, 488, "Not Acceptable Here", call.localTag)
@@ -2255,10 +2297,23 @@ class SipAccount(
             return
         }
         reply(message, 200, "OK", call.localTag, answer, "application/sdp", sessionExpires = message.header("Session-Expires"))
-        if (call.answered) scope.launch(Dispatchers.IO) {
+        if (call.answered) {
+            val epoch = sdpEpoch
+            scope.launch(Dispatchers.IO) {
+                if (call.sdpEpoch != epoch) return@launch
                 startMedia(call, plan)
-                startVideo(call, Sdp.parseVideo(message.body))
+                if (call.sdpEpoch != epoch) return@launch
+                startVideo(call, Sdp.parseVideo(message.body), epoch)
             }
+        }
+    }
+
+    /** Stores the newest remote SDP and marks older media work as stale. */
+    private fun applyRemoteSdp(call: SipCall, sdp: String): Long = synchronized(call) {
+        call.latestRemoteSdp = sdp
+        val next = call.sdpEpoch + 1
+        call.sdpEpoch = next
+        next
     }
 
     private fun onUpdate(message: SipMessage) {
@@ -2278,7 +2333,7 @@ class SipAccount(
             reply(message, 200, "OK", call.localTag)
             return
         }
-        call.latestRemoteSdp = message.body
+        val sdpEpoch = applyRemoteSdp(call, message.body)
         val media = call.media ?: RtpAudio(context, transport?.localIp.orEmpty()).also { call.media = it }
         val offer = Sdp.parse(message.body)
         if (offer == null) {
@@ -2322,11 +2377,14 @@ class SipAccount(
                 call.hasEarlyMedia = true
                 ToneGenerator.stopRingback()
             }
+            val epoch = sdpEpoch
             scope.launch(Dispatchers.IO) {
+                if (call.sdpEpoch != epoch) return@launch
                 startMedia(call, plan)
+                if (call.sdpEpoch != epoch) return@launch
                 val parsedVid = Sdp.parseVideo(message.body)
                 if (parsedVid?.usable == true || wasAnsweredAtUpdate) {
-                    startVideo(call, parsedVid)
+                    startVideo(call, parsedVid, epoch)
                 }
             }
         }
@@ -2366,8 +2424,12 @@ class SipAccount(
         sdpBody: String?,
         amrOctetAligned: Boolean? = null,
     ) {
+        // Capture the SDP version now; if a newer SDP (such as an early UPDATE that
+        // disables video) arrives while this coroutine runs, drop the stale work.
+        val epoch = call.sdpEpoch
         scope.launch(Dispatchers.IO) {
             if (call.state == CallState.ENDED || call.state == CallState.FAILED) return@launch
+            if (call.sdpEpoch != epoch) return@launch
             val remote = sdpBody?.takeIf { it.isNotBlank() }?.let { Sdp.parse(it) } ?: run {
                 Log.w("JioCall", "negotiateAndStart: no usable SDP: $sdpBody")
                 return@launch
@@ -2377,8 +2439,10 @@ class SipAccount(
                 return@launch
             }
             if (call.state == CallState.ENDED || call.state == CallState.FAILED) return@launch
+            if (call.sdpEpoch != epoch) return@launch
             startMedia(call, plan)
-            startVideo(call, Sdp.parseVideo(sdpBody.orEmpty()))
+            if (call.sdpEpoch != epoch) return@launch
+            startVideo(call, Sdp.parseVideo(sdpBody.orEmpty()), epoch)
         }
     }
 
@@ -2937,12 +3001,25 @@ class SipAccount(
         call.endedAt = System.currentTimeMillis()
         val oldMedia = call.media
         call.media = null
-        if (call.recording && oldMedia != null) {
-            val file = oldMedia.stopRecording()
+        val stoppedFile = if (call.recording && oldMedia != null) {
             call.recording = false
-            if (file != null && file.exists() && file.length() > 44) {
-                call.recordingPath = file.absolutePath
+            oldMedia.stopRecording()
+        } else {
+            call.recording = false
+            null
+        }
+        if (call.recordingBaseFile != null || stoppedFile != null) {
+            call.recordingPath = synchronized(call.recordingFileLock) {
+                val base = call.recordingBaseFile
+                val merged = when {
+                    base != null && stoppedFile != null && stoppedFile.absolutePath != base.absolutePath ->
+                        CallRecorder.appendWavSegment(base, stoppedFile)
+                    base != null && base.exists() && base.length() > 44L -> base
+                    else -> stoppedFile
+                }
+                CallRecorder.finalizeRecordingFile(context, merged)
             }
+            call.recordingBaseFile = null
         }
         if (oldMedia != null) {
             scope.launch(Dispatchers.IO) { oldMedia.stop() }

@@ -1,12 +1,14 @@
 package com.pp.jiocall.data
 
 import android.content.Context
+import com.pp.jiocall.sip.CallRecorder
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** Accounts, settings and the call log, kept in the app's private preferences. */
 class Store(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("jiocall", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("jiocall", Context.MODE_PRIVATE)
     private val lock = Any()
 
     fun loadSettings(): AppSettings = synchronized(lock) {
@@ -57,18 +59,23 @@ class Store(context: Context) {
     }
 
     /** Removes one call log entry and its recording file if no other entry uses it. */
-    fun deleteCall(id: String): List<CallLogEntry> = synchronized(lock) {
-        val current = loadCalls()
-        val removed = current.firstOrNull { it.id == id }
-        val next = current.filterNot { it.id == id }
-        val array = JSONArray()
-        next.forEach { array.put(it.toJson()) }
-        prefs.edit().putString(KEY_CALLS, array.toString()).apply()
-        val path = removed?.recordingPath
-        if (path != null && next.none { it.recordingPath == path }) {
-            runCatching { java.io.File(path).takeIf { it.exists() }?.delete() }
+    fun deleteCall(id: String): List<CallLogEntry> {
+        val next: List<CallLogEntry>
+        val path: String?
+        synchronized(lock) {
+            val current = loadCalls()
+            val removed = current.firstOrNull { it.id == id }
+            next = current.filterNot { it.id == id }
+            val array = JSONArray()
+            next.forEach { array.put(it.toJson()) }
+            prefs.edit().putString(KEY_CALLS, array.toString()).apply()
+            path = removed?.recordingPath
         }
-        next
+        // File I/O stays outside the store lock so other reads are not blocked.
+        if (path != null && next.none { it.recordingPath == path }) {
+            CallRecorder.deleteRecordingFile(appContext, path)
+        }
+        return next
     }
 
     /** Marks every unread missed call as seen. Set [sync] when persisting from a BroadcastReceiver. */
@@ -91,11 +98,23 @@ class Store(context: Context) {
         prefs.edit().putBoolean(KEY_FULL_SCREEN_ASK_DISMISSED, dismissed).apply()
     }
 
-    fun clearCalls() = synchronized(lock) {
-        loadCalls().mapNotNull { it.recordingPath }.distinct().forEach { path ->
-            runCatching { java.io.File(path).takeIf { it.exists() }?.delete() }
+    fun isStoragePromptDismissed(): Boolean = synchronized(lock) {
+        prefs.getBoolean(KEY_STORAGE_ASK_DISMISSED, false)
+    }
+
+    fun setStoragePromptDismissed(dismissed: Boolean = true) = synchronized(lock) {
+        prefs.edit().putBoolean(KEY_STORAGE_ASK_DISMISSED, dismissed).apply()
+    }
+
+    fun clearCalls() {
+        val paths = synchronized(lock) {
+            val saved = loadCalls().mapNotNull { it.recordingPath }.distinct()
+            prefs.edit().remove(KEY_CALLS).apply()
+            saved
         }
-        prefs.edit().remove(KEY_CALLS).apply()
+        paths.forEach { path ->
+            CallRecorder.deleteRecordingFile(appContext, path)
+        }
     }
 
     fun loadContacts(): List<ContactItem> = synchronized(lock) {
@@ -124,6 +143,7 @@ class Store(context: Context) {
         const val KEY_CALLS = "calls"
         const val KEY_CONTACTS = "contacts"
         const val KEY_FULL_SCREEN_ASK_DISMISSED = "full_screen_ask_dismissed"
+        const val KEY_STORAGE_ASK_DISMISSED = "storage_ask_dismissed"
         const val MAX_CALLS = 200
     }
 }

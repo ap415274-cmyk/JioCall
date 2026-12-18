@@ -242,7 +242,7 @@ class JioClient(private val context: Context) {
         }
         OtpSession(
             sentTo = response.header("X-AMN"),
-            cookie = response.header("Set-Cookie").orEmpty(),
+            cookie = response.header("Set-Cookie").orEmpty().substringBefore(';').trim(),
         )
     }
 

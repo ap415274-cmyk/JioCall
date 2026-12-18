@@ -9,6 +9,7 @@ import com.pp.jiocall.data.AppSettings
 import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.PhoneUtils
 import com.pp.jiocall.sip.AccountStatus
+import com.pp.jiocall.sip.CallRecorder
 import com.pp.jiocall.sip.SipEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,7 +22,6 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.io.File
 
 /** Everything the screens show, and the actions they trigger. */
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -42,11 +42,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, ContactLookupIndex(emptyList()))
 
-    val availableRecordings: StateFlow<Set<String>> = calls
-        .map { list ->
-            val paths = list.mapNotNull { it.recordingPath }.distinct()
-            if (paths.isEmpty()) emptySet() else paths.filterTo(mutableSetOf()) { File(it).exists() }
-        }
+    private val recordingRefreshTick = MutableStateFlow(0)
+
+    val availableRecordings: StateFlow<Set<String>> = combine(calls, recordingRefreshTick) { list, _ ->
+        val paths = list.mapNotNull { it.recordingPath?.takeIf { p -> p.isNotBlank() } }.distinct()
+        if (paths.isEmpty()) emptySet() else paths.filterTo(mutableSetOf()) { CallRecorder.isRecordingAvailable(context, it) }
+    }
         .flowOn(Dispatchers.IO)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
@@ -218,6 +219,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun markMissedCallsSeen() = app.markMissedCallsSeen()
 
     fun refreshCalls() = app.refreshCalls()
+
+    fun refreshRecordings() {
+        recordingRefreshTick.value += 1
+    }
 
     fun importContactsIfNeeded() = app.importContactsIfNeeded()
 

@@ -113,6 +113,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class MainActivity : ComponentActivity() {
     private val intentNumber = MutableStateFlow<String?>(null)
     private val openCallRequest = MutableStateFlow(0)
+    private val answerCallRequest = MutableStateFlow(0)
     private val openRecentsRequest = MutableStateFlow(0)
     private val autoCallRequest = MutableStateFlow<Pair<String, Boolean>?>(null)
 
@@ -129,6 +130,8 @@ class MainActivity : ComponentActivity() {
             JioCallTheme(darkTheme = settings.darkMode, manageSystemBars = false) {
                 val context = LocalContext.current
                 val app = context.applicationContext as? App
+                var showStorageAsk by rememberSaveable { mutableStateOf(false) }
+                var pendingFullScreenAfterStorage by rememberSaveable { mutableStateOf(false) }
                 var showFullScreenAsk by rememberSaveable { mutableStateOf(false) }
                 var permissionsChecked by remember { mutableStateOf(false) }
                 // Android 14+ blocks full-screen incoming call pop-ups until the user allows them.
@@ -141,6 +144,16 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                fun askStorageOrNext() {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        !com.pp.jiocall.sip.CallRecorder.hasPublicStoragePermission(context) &&
+                        app?.store?.isStoragePromptDismissed() != true
+                    ) {
+                        showStorageAsk = true
+                    } else {
+                        askFullScreenIfNeeded()
+                    }
+                }
                 val permissions = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions(),
                 ) { grants ->
@@ -148,16 +161,32 @@ class MainActivity : ComponentActivity() {
                     if (grants[Manifest.permission.READ_CONTACTS] == true) {
                         app?.importContactsIfNeeded()
                     }
-                    // Ask for full-screen alerts only after the normal permission prompts finish.
-                    askFullScreenIfNeeded()
+                    viewModel.refreshRecordings()
+                    // Ask for File Manager / full-screen alerts after runtime prompts finish.
+                    askStorageOrNext()
+                }
+                val activityLifecycle = LocalLifecycleOwner.current
+                DisposableEffect(activityLifecycle) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME && pendingFullScreenAfterStorage) {
+                            pendingFullScreenAfterStorage = false
+                            askFullScreenIfNeeded()
+                        }
+                    }
+                    activityLifecycle.lifecycle.addObserver(observer)
+                    onDispose { activityLifecycle.lifecycle.removeObserver(observer) }
                 }
                 LaunchedEffect(Unit) {
                     val wanted = buildList {
                         add(Manifest.permission.CAMERA)
                         add(Manifest.permission.RECORD_AUDIO)
                         add(Manifest.permission.READ_CONTACTS)
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                            add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             add(Manifest.permission.POST_NOTIFICATIONS)
+                            add(Manifest.permission.READ_MEDIA_AUDIO)
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -169,11 +198,12 @@ class MainActivity : ComponentActivity() {
                         permissions.launch(wanted.toTypedArray())
                     } else {
                         permissionsChecked = true
-                        askFullScreenIfNeeded()
+                        askStorageOrNext()
                     }
                 }
                 val externalDialNumber by intentNumber.collectAsStateWithLifecycle()
                 val openCallTrigger by openCallRequest.collectAsStateWithLifecycle()
+                val answerCallTrigger by answerCallRequest.collectAsStateWithLifecycle()
                 val openRecentsTrigger by openRecentsRequest.collectAsStateWithLifecycle()
                 val autoCall by autoCallRequest.collectAsStateWithLifecycle()
                 MainContent(
@@ -181,11 +211,54 @@ class MainActivity : ComponentActivity() {
                     settings = settings,
                     externalDialNumber = externalDialNumber,
                     openCallTrigger = openCallTrigger,
+                    answerCallTrigger = answerCallTrigger,
                     openRecentsTrigger = openRecentsTrigger,
                     autoCall = if (permissionsChecked) autoCall else null,
                     onExternalNumberConsumed = { intentNumber.value = null },
+                    onAnswerCallConsumed = { answerCallRequest.value = 0 },
                     onAutoCallConsumed = { autoCallRequest.value = null },
                 )
+                if (showStorageAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    AlertDialog(
+                        onDismissRequest = {
+                            showStorageAsk = false
+                            app?.store?.setStoragePromptDismissed(true)
+                            askFullScreenIfNeeded()
+                        },
+                        title = { Text("Allow file manager access") },
+                        text = {
+                            Text(
+                                "To save call recordings directly in Music/JioCall with standard date & time filenames " +
+                                    "and show them in your file manager and Recent calls, allow All files access for JioCall.",
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    showStorageAsk = false
+                                    pendingFullScreenAfterStorage = true
+                                    val perApp = Intent(
+                                        android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                        "package:${context.packageName}".toUri(),
+                                    )
+                                    val fallback = Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                    runCatching { context.startActivity(perApp) }.onFailure {
+                                        runCatching { context.startActivity(fallback) }
+                                    }
+                                },
+                            ) { Text("Allow") }
+                        },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    showStorageAsk = false
+                                    app?.store?.setStoragePromptDismissed(true)
+                                    askFullScreenIfNeeded()
+                                },
+                            ) { Text("Not now") }
+                        },
+                    )
+                }
                 if (showFullScreenAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     AlertDialog(
                         onDismissRequest = {
@@ -242,6 +315,14 @@ class MainActivity : ComponentActivity() {
     private fun readIntentExtras(intent: Intent?) {
         if (intent == null) return
         intentNumber.value = extractNumberFromIntent(intent)
+        // Consume the dial URI so a rotation or activity recreation does not refill the dialer.
+        if (intent.action == Intent.ACTION_DIAL || intent.action == Intent.ACTION_VIEW) {
+            intent.data = null
+        }
+        if (intent.getBooleanExtra(com.pp.jiocall.sip.CallService.EXTRA_ANSWER_CALL, false)) {
+            intent.removeExtra(com.pp.jiocall.sip.CallService.EXTRA_ANSWER_CALL)
+            answerCallRequest.value += 1
+        }
         if (intent.getBooleanExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_CALL, false)) {
             openCallRequest.value += 1
             intent.removeExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_CALL)
@@ -268,8 +349,13 @@ class MainActivity : ComponentActivity() {
         if (action == Intent.ACTION_DIAL || action == Intent.ACTION_VIEW) {
             val uri = intent.data ?: return null
             val scheme = uri.scheme
-            if (scheme == "tel" || scheme == "sip") {
+            if (scheme == "tel") {
                 return uri.schemeSpecificPart?.replace(Regex("[^0-9+*#]"), "")
+            }
+            if (scheme == "sip" || scheme == "sips") {
+                // sip:199@192.168.29.1:5060 -> only the user part is the number.
+                val user = uri.schemeSpecificPart?.substringBefore('@')?.substringBefore(';').orEmpty()
+                return user.replace(Regex("[^0-9+*#]"), "").takeIf { it.isNotEmpty() }
             }
         }
         return null
@@ -290,9 +376,11 @@ private fun MainContent(
     settings: com.pp.jiocall.data.AppSettings = viewModel.settings.collectAsStateWithLifecycle().value,
     externalDialNumber: String? = null,
     openCallTrigger: Int = 0,
+    answerCallTrigger: Int = 0,
     openRecentsTrigger: Int = 0,
     autoCall: Pair<String, Boolean>? = null,
     onExternalNumberConsumed: () -> Unit = {},
+    onAnswerCallConsumed: () -> Unit = {},
     onAutoCallConsumed: () -> Unit = {},
 ) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
@@ -354,7 +442,10 @@ private fun MainContent(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> isActivityResumed = true
+                Lifecycle.Event.ON_RESUME -> {
+                    isActivityResumed = true
+                    viewModel.refreshRecordings()
+                }
                 Lifecycle.Event.ON_PAUSE -> isActivityResumed = false
                 else -> Unit
             }
@@ -463,6 +554,32 @@ private fun MainContent(
         viewModel.dial(request.first, video = request.second)
         onAutoCallConsumed()
     }
+    LaunchedEffect(answerCallTrigger) {
+        if (answerCallTrigger > 0) {
+            isCallMinimized = false
+            route = null
+            viewModel.answer()
+            onAnswerCallConsumed()
+        }
+    }
+
+    // Fallback Back handler for an active call. Declared before the pager so inner
+    // screens (Recents/Contacts history, keypad) get the first chance to handle Back.
+    BackHandler(enabled = call != null && route == null) {
+        val current = call ?: return@BackHandler
+        if (current.finished) {
+            viewModel.dismissCall()
+            isCallMinimized = false
+        } else if (!current.outgoing && current.state == com.pp.jiocall.sip.CallState.RINGING) {
+            // Do not hide an unanswered ringing call into the floating bar; silence & move task back instead.
+            viewModel.silenceRinger()
+            (callContext as? Activity)?.moveTaskToBack(true)
+        } else if (!isCallMinimized) {
+            isCallMinimized = true
+        } else {
+            (callContext as? Activity)?.moveTaskToBack(true)
+        }
+    }
 
     if (!view.isInEditMode) {
         LaunchedEffect(settings.darkMode, fullScreenDarkCall) {
@@ -476,11 +593,13 @@ private fun MainContent(
             (view.context as? Activity)?.window?.attributes?.softInputMode
                 ?: WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
         }
-        DisposableEffect(hasActiveCall, fullScreenDarkCall) {
+        DisposableEffect(hasActiveCall, fullScreenDarkCall, isCallMinimized) {
             val activity = view.context as? Activity
             if (activity != null) {
-                activity.setShowWhenLocked(hasActiveCall)
-                activity.setTurnScreenOn(hasActiveCall)
+                // A minimized call must not expose the dialer/recents/settings over the lock screen.
+                val showOverLock = hasActiveCall && !isCallMinimized
+                activity.setShowWhenLocked(showOverLock)
+                activity.setTurnScreenOn(showOverLock)
                 activity.volumeControlStream = if (hasActiveCall) {
                     AudioManager.STREAM_VOICE_CALL
                 } else {
@@ -835,24 +954,6 @@ private fun MainContent(
         }
 
         val currentCall = call
-
-        // Register call BackHandler before CallScreen so CallScreen's inner keypad BackHandler
-        // wins when open, and gate on route == null so open overlays dismiss before call actions.
-        BackHandler(enabled = currentCall != null && route == null) {
-            val current = currentCall ?: return@BackHandler
-            if (current.finished) {
-                viewModel.dismissCall()
-                isCallMinimized = false
-            } else if (!current.outgoing && current.state == com.pp.jiocall.sip.CallState.RINGING) {
-                // Do not hide an unanswered ringing call into the floating bar; silence & move task back instead.
-                viewModel.silenceRinger()
-                (callContext as? Activity)?.moveTaskToBack(true)
-            } else if (!isCallMinimized) {
-                isCallMinimized = true
-            } else {
-                (callContext as? Activity)?.moveTaskToBack(true)
-            }
-        }
 
         // 3. True Edge-to-Edge Full-Screen CallScreen with silky spring expand
         AnimatedVisibility(

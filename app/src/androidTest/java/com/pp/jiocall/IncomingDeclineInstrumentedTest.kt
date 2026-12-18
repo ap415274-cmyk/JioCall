@@ -114,9 +114,9 @@ class IncomingDeclineInstrumentedTest {
         // Stationary pocket tap must NOT accidentally decline or answer, and should surface slide hint.
         composeRule.waitForIdle()
         composeRule.onNodeWithContentDescription("Slide to decline").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithText("Slide to decline").assertIsDisplayed()
+        composeRule.onNodeWithText("Swipe up to decline").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Slide to answer").assertIsDisplayed().performTouchInput { click() }
-        composeRule.onNodeWithText("Slide to answer").assertIsDisplayed()
+        composeRule.onNodeWithText("Swipe up to answer").assertIsDisplayed()
         composeRule.waitForIdle()
         assertEquals("Stationary tap must not trigger decline", 0, primaryDeclines.get())
         assertEquals("Stationary tap must not trigger answer", 0, primaryAnswers.get())
@@ -132,7 +132,9 @@ class IncomingDeclineInstrumentedTest {
         assertEquals("Slide should trigger primary decline once", 1, primaryDeclines.get())
         assertEquals("Slide should trigger primary answer once", 1, primaryAnswers.get())
 
-        // Accessibility (TalkBack) click action on primary slide handle works too.
+        // Accessibility (TalkBack) click action on primary slide handle works too after safety-reset window.
+        composeRule.mainClock.advanceTimeBy(3_200)
+        composeRule.waitForIdle()
         composeRule.onNodeWithContentDescription("Slide to decline")
             .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()

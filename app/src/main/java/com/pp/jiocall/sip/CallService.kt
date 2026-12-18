@@ -300,43 +300,35 @@ class CallService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         when (action) {
-            ACTION_ANSWER -> {
-                val engine = (application as? App)?.engine
-                val current = engine?.call?.value
-                val callerName = current?.name?.ifEmpty { current.number.ifEmpty { "Call" } } ?: "Call"
-                val isVideo = current?.videoOffered == true || current?.video == true || current?.cameraOn == true
-                // Promote to MICROPHONE foreground service BEFORE engine.answer() starts AudioRecord,
-                // preventing Android 11-16 from muting mic input when answered from notification/background.
-                dispatchNotification(
-                    mode = MODE_ONGOING,
-                    title = callerName,
-                    text = "Connecting…",
-                    startedAt = current?.startedAt ?: 0L,
-                    isMuted = false,
-                    isSpeaker = engine?.speaker?.value ?: false,
-                    isVideo = isVideo,
-                )
-                engine?.answer()
-                val open = Intent(this, MainActivity::class.java).apply {
-                    this.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    putExtra(EXTRA_OPEN_CALL, true)
-                }
-                runCatching { startActivity(open) }
-                return START_STICKY
-            }
-
             ACTION_DECLINE -> {
+                if (!isForeground) {
+                    ensureMinimalForegroundBeforeStop()
+                }
                 handleDeclineInternal()
                 return START_STICKY
             }
 
             ACTION_TOGGLE_MUTE -> {
-                (application as? App)?.engine?.toggleMute()
+                val app = application as? App
+                app?.engine?.toggleMute()
+                val activeCall = app?.engine?.call?.value
+                if (activeCall != null) {
+                    reassertCallForeground(app, activeCall)
+                } else if (!isForeground) {
+                    ensureMinimalForegroundBeforeStop(app)
+                }
                 return START_STICKY
             }
 
             ACTION_TOGGLE_SPEAKER -> {
-                (application as? App)?.engine?.toggleSpeaker()
+                val app = application as? App
+                app?.engine?.toggleSpeaker()
+                val activeCall = app?.engine?.call?.value
+                if (activeCall != null) {
+                    reassertCallForeground(app, activeCall)
+                } else if (!isForeground) {
+                    ensureMinimalForegroundBeforeStop(app)
+                }
                 return START_STICKY
             }
 
@@ -397,23 +389,7 @@ class CallService : Service() {
                     )
                 } else {
                     if (!isForeground) {
-                        runCatching {
-                            val fallbackStatus = statusNotification(
-                                getString(R.string.app_name),
-                                app?.let { resolveIdleStatus(it).second } ?: "Ready",
-                            )
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                startForeground(
-                                    STATUS_NOTIFICATION_ID,
-                                    fallbackStatus,
-                                    resolveForegroundType(MODE_STATUS, false, Build.VERSION.SDK_INT),
-                                )
-                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                startForeground(STATUS_NOTIFICATION_ID, fallbackStatus, 0)
-                            } else {
-                                startForeground(STATUS_NOTIFICATION_ID, fallbackStatus)
-                            }
-                        }
+                        ensureMinimalForegroundBeforeStop(app)
                     }
                     clearForegroundFlags()
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -429,15 +405,79 @@ class CallService : Service() {
         if (mode == MODE_STATUS) {
             lastStatusTitle = title
             lastStatusText = text
-            // If a call is currently active, DO NOT overwrite ongoing call notification with registration status!
-            val currentCall = (application as? App)?.engine?.call?.value
-            if (currentCall != null && currentCall.state != com.pp.jiocall.sip.CallState.ENDED && currentCall.state != com.pp.jiocall.sip.CallState.FAILED) {
+            // If a call is currently active, DO NOT overwrite ongoing call notification with registration status,
+            // but still satisfy the startForegroundService() contract on the active call notification!
+            val currentCall = app?.engine?.call?.value
+            if (currentCall != null && !currentCall.finished) {
+                reassertCallForeground(app, currentCall)
                 return START_STICKY
+            }
+            // Idle/status notifications belong only to the optional background service.
+            // Without it, stop instead of leaving a "Ready" foreground service running.
+            val bgSettings = app?.store?.loadSettings()
+            val hasEnabledAccount = app?.store?.loadAccounts()?.any { it.enabled } == true
+            if (bgSettings?.backgroundService != true || !hasEnabledAccount) {
+                if (!isForeground) ensureMinimalForegroundBeforeStop(app)
+                clearForegroundFlags()
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                runCatching { getSystemService(NotificationManager::class.java)?.cancel(STATUS_NOTIFICATION_ID) }
+                stopSelf()
+                return START_NOT_STICKY
             }
         }
 
-        dispatchNotification(mode, title, text, startedAt, isMuted, isSpeaker, isVideo)
+        dispatchNotification(mode, title, text, startedAt, isMuted, isSpeaker, isVideo, forceStartForeground = true)
         return START_STICKY
+    }
+
+    private fun ensureMinimalForegroundBeforeStop(app: App? = application as? App) {
+        runCatching {
+            val fallbackStatus = statusNotification(
+                getString(R.string.app_name),
+                app?.let { resolveIdleStatus(it).second } ?: "Ready",
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    STATUS_NOTIFICATION_ID,
+                    fallbackStatus,
+                    resolveForegroundType(MODE_STATUS, false, Build.VERSION.SDK_INT),
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(STATUS_NOTIFICATION_ID, fallbackStatus, 0)
+            } else {
+                startForeground(STATUS_NOTIFICATION_ID, fallbackStatus)
+            }
+            isForeground = true
+            currentNotificationId = STATUS_NOTIFICATION_ID
+        }
+    }
+
+    private fun reassertCallForeground(app: App?, call: CallSnapshot) {
+        val callerName = call.name.ifEmpty { call.number.ifEmpty { "Call" } }
+        if (shouldShowIncomingNotification(call)) {
+            val incomingText = if (call.videoOffered) "Incoming video call" else "Incoming call"
+            dispatchNotification(MODE_INCOMING, callerName, incomingText, 0L, false, false, forceStartForeground = true)
+        } else {
+            val isVideo = call.video || call.videoActive || call.cameraOn || (call.answering && call.videoOffered)
+            val baseText = when (call.state) {
+                com.pp.jiocall.sip.CallState.DIALING -> "Dialing…"
+                com.pp.jiocall.sip.CallState.RINGING -> if (call.answering) "Connecting…" else "Ringing…"
+                com.pp.jiocall.sip.CallState.HELD -> if (call.recording) "On hold • REC" else "Call on hold"
+                com.pp.jiocall.sip.CallState.ACTIVE -> if (call.recording) "Ongoing call • REC" else "Ongoing call"
+                else -> "Call in progress"
+            }
+            val statusText = if (call.accountTitle.isNotBlank()) "$baseText · ${call.accountTitle}" else baseText
+            dispatchNotification(
+                mode = MODE_ONGOING,
+                title = callerName,
+                text = statusText,
+                startedAt = call.startedAt,
+                isMuted = call.muted,
+                isSpeaker = app?.engine?.speaker?.value ?: false,
+                isVideo = isVideo,
+                forceStartForeground = true,
+            )
+        }
     }
 
     private fun dispatchNotification(
@@ -448,8 +488,10 @@ class CallService : Service() {
         isMuted: Boolean,
         isSpeaker: Boolean,
         isVideo: Boolean = false,
+        forceStartForeground: Boolean = false,
     ) {
-        if (isForeground &&
+        if (!forceStartForeground &&
+            isForeground &&
             mode == lastMode &&
             title == lastTitle &&
             text == lastText &&
@@ -495,7 +537,7 @@ class CallService : Service() {
                     hasCameraPermission = hasCameraPermission(this),
                     isVideoCall = isVideo,
                 )
-                if (!isForeground || currentType != type || currentNotificationId != targetId) {
+                if (forceStartForeground || !isForeground || currentType != type || currentNotificationId != targetId) {
                     val appliedType = try {
                         startForeground(targetId, notif, type)
                         type
@@ -506,9 +548,13 @@ class CallService : Service() {
                         val withoutCamera = type and cameraMask.inv()
                         val mediaMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or cameraMask
                         val phoneCallOnly = type and mediaMask.inv()
-                        val candidates = listOf(withoutCamera, phoneCallOnly)
-                            .filter { it != 0 && it != type }
-                            .distinct()
+                        val candidates = buildList {
+                            add(withoutCamera)
+                            add(phoneCallOnly)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                add(ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
+                            }
+                        }.filter { it != 0 && it != type }.distinct()
                         var startedType = 0
                         for (candidate in candidates) {
                             Log.w("CallService", "FGS promotion blocked (${se.message}); retrying with type=$candidate")
@@ -520,7 +566,11 @@ class CallService : Service() {
                         }
                         if (startedType == 0) {
                             Log.w("CallService", "All FGS fallbacks blocked (${se.message})")
-                            manager?.notify(targetId, notif)
+                            // Never post a CallStyle notification without a running FGS.
+                            val fallback = statusNotification(title, if (text.isBlank()) "Call in progress" else text)
+                            runCatching { manager?.notify(targetId, fallback) }
+                            ensureMinimalForegroundBeforeStop()
+                            if (!isForeground) stopSelf()
                         }
                         startedType
                     }
@@ -541,7 +591,7 @@ class CallService : Service() {
                     )
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (!isForeground || currentNotificationId != targetId) {
+                if (forceStartForeground || !isForeground || currentNotificationId != targetId) {
                     startForeground(targetId, notif, 0)
                     isForeground = true
                     currentNotificationId = targetId
@@ -550,7 +600,7 @@ class CallService : Service() {
                 }
                 setMicrophoneForegroundActive(mode == MODE_ONGOING, settled = mode == MODE_ONGOING)
             } else {
-                if (!isForeground || currentNotificationId != targetId) {
+                if (forceStartForeground || !isForeground || currentNotificationId != targetId) {
                     startForeground(targetId, notif)
                     isForeground = true
                     currentNotificationId = targetId
@@ -591,6 +641,11 @@ class CallService : Service() {
             } else {
                 val fallback = statusNotification(title, text)
                 runCatching { manager?.notify(targetId, fallback) }
+            }
+            // A service started with startForegroundService() must become foreground or stop.
+            if (!isForeground) {
+                ensureMinimalForegroundBeforeStop()
+                if (!isForeground) stopSelf()
             }
         }
     }
@@ -671,8 +726,14 @@ class CallService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val answerIntent = Intent(this, CallService::class.java).apply { action = ACTION_ANSWER }
-        val answerPending = PendingIntent.getForegroundService(
+        // Open the activity directly: Android 12+ blocks an activity launch from a
+        // service that a notification action started (notification trampoline).
+        val answerIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_ANSWER_CALL, true)
+            putExtra(EXTRA_OPEN_CALL, true)
+        }
+        val answerPending = PendingIntent.getActivity(
             this,
             2,
             answerIntent,
@@ -872,6 +933,7 @@ class CallService : Service() {
         private const val MISSED_NOTIFICATION_ID = 44
 
         const val EXTRA_OPEN_CALL = "open_call"
+        const val EXTRA_ANSWER_CALL = "answer_call"
         const val EXTRA_OPEN_RECENTS = "open_recents"
         const val EXTRA_AUTO_CALL_NUMBER = "auto_call_number"
         const val EXTRA_AUTO_CALL_VIDEO = "auto_call_video"
@@ -1121,6 +1183,9 @@ class CallService : Service() {
             // Actively request ongoing MIC+PHONE_CALL foreground promotion in case AsyncFlow hasn't dispatched yet
             val snap = (context.applicationContext as? App)?.engine?.call?.value
             val speaker = (context.applicationContext as? App)?.engine?.speaker?.value ?: false
+            if (snap != null && shouldShowIncomingNotification(snap)) {
+                return false
+            }
             if (snap != null && !snap.finished) {
                 val title = snap.name.ifEmpty { snap.number.ifEmpty { "Call" } }
                 val status = if (snap.answered) "Ongoing call" else "Connecting…"
@@ -1164,12 +1229,64 @@ class CallService : Service() {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
 
+        private fun startServiceSafely(context: Context, intent: Intent) {
+            val started = runCatching { ContextCompat.startForegroundService(context, intent) }.isSuccess
+            if (started) return
+            val mode = intent.getIntExtra(EXTRA_MODE, MODE_STATUS)
+            if (mode == MODE_STATUS) return
+            val title = intent.getStringExtra(EXTRA_TITLE) ?: context.getString(R.string.app_name)
+            val text = intent.getStringExtra(EXTRA_TEXT)
+                ?: if (mode == MODE_INCOMING) "Incoming call" else "Call in progress"
+            notifyPlainCall(context, title, text)
+        }
+
+        /** Android 12+ can reject startForegroundService() from the background; still show a plain alert. */
+        private fun notifyPlainCall(context: Context, title: String, text: String) {
+            runCatching {
+                val manager = context.getSystemService(NotificationManager::class.java) ?: return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    manager.getNotificationChannel(CHANNEL_INCOMING) == null
+                ) {
+                    manager.createNotificationChannel(
+                        NotificationChannel(
+                            CHANNEL_INCOMING,
+                            "Incoming Calls",
+                            NotificationManager.IMPORTANCE_HIGH,
+                        ).apply {
+                            setSound(null, null)
+                            enableVibration(false)
+                            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                        },
+                    )
+                }
+                val open = PendingIntent.getActivity(
+                    context,
+                    0,
+                    Intent(context, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        putExtra(EXTRA_OPEN_CALL, true)
+                    },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                val notif = NotificationCompat.Builder(context, CHANNEL_INCOMING)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setSmallIcon(R.drawable.ic_call)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_CALL)
+                    .setAutoCancel(true)
+                    .setContentIntent(open)
+                    .build()
+                manager.notify(CALL_NOTIFICATION_ID, notif)
+            }
+        }
+
         fun start(context: Context) {
             val intent = Intent(context, CallService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_MODE, MODE_STATUS)
             }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            startServiceSafely(context, intent)
         }
 
         fun update(context: Context, title: String, text: String) {
@@ -1178,7 +1295,7 @@ class CallService : Service() {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_TEXT, text)
             }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            startServiceSafely(context, intent)
         }
 
         fun showIncoming(context: Context, callerName: String) {
@@ -1187,7 +1304,7 @@ class CallService : Service() {
                 putExtra(EXTRA_TITLE, callerName)
                 putExtra(EXTRA_IS_INCOMING, true)
             }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            startServiceSafely(context, intent)
         }
 
         fun showOngoing(
@@ -1208,7 +1325,7 @@ class CallService : Service() {
                 putExtra(EXTRA_IS_SPEAKER, isSpeaker)
                 putExtra(EXTRA_IS_VIDEO, isVideo)
             }
-            runCatching { ContextCompat.startForegroundService(context, intent) }
+            startServiceSafely(context, intent)
         }
 
         fun stop(context: Context) {

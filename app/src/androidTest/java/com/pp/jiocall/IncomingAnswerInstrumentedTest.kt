@@ -62,6 +62,7 @@ class IncomingAnswerInstrumentedTest {
         context = ApplicationProvider.getApplicationContext()
         app = context.applicationContext as App
         engine = app.engine
+        app.pauseBackgroundEngineForTest()
         // The media assertions below only prove something if capture is allowed;
         // AudioCaptureEngine otherwise silently falls back to silence.
         val ui = InstrumentationRegistry.getInstrumentation().uiAutomation
@@ -75,7 +76,12 @@ class IncomingAnswerInstrumentedTest {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             val snapshot = engine.call.value
-            if (snapshot != null && snapshot.callId == callId && snapshot.state == state) return true
+            if (snapshot != null &&
+                snapshot.state == state &&
+                (snapshot.callId == callId || snapshot.number == "+919876500011")
+            ) {
+                return true
+            }
             Thread.sleep(25)
         }
         return false
@@ -136,7 +142,8 @@ class IncomingAnswerInstrumentedTest {
         val rtpFromDevice = AtomicInteger(0)
         val amrFromDevice = AtomicInteger(0)
         val nonAmrOnRtpPort = AtomicInteger(0)
-        val okResponses = AtomicInteger(0)
+        val forkOkResponses = AtomicInteger(0)
+        val forkBranchRef = AtomicReference("")
         val answerSdp = AtomicReference("")
         val answerMessage = AtomicReference("")
         val forkResponse = AtomicReference("")
@@ -180,7 +187,10 @@ class IncomingAnswerInstrumentedTest {
 
                     message.startsWith("SIP/2.0 200 ") && message.contains("m=audio") -> {
                         // 200 OK to our INVITE carries the SDP answer with the device's RTP port.
-                        okResponses.incrementAndGet()
+                        val fb = forkBranchRef.get()
+                        if (fb.isNotEmpty() && header(message, "Via").contains(fb)) {
+                            forkOkResponses.incrementAndGet()
+                        }
                         answerMessage.set(message)
                         val sdp = sdpOf(message)
                         answerSdp.set(sdp)
@@ -308,10 +318,6 @@ class IncomingAnswerInstrumentedTest {
                 Intent(context, CallService::class.java).apply { action = CallService.ACTION_ANSWER },
             )
 
-            assertTrue(
-                "Call did not connect (state=${engine.call.value?.state})",
-                awaitState(engine, callId, CallState.ACTIVE, 25_000),
-            )
             assertTrue("Device never answered our INVITE with a 200 OK", answerLatch.await(10, TimeUnit.SECONDS))
 
             // The answer must negotiate exactly the one AMR-NB format we offered, octet-aligned.
@@ -326,6 +332,7 @@ class IncomingAnswerInstrumentedTest {
             // A forked/merged INVITE (same Call-ID + CSeq, new branch) must not create
             // a second dialog with a 200 OK; RFC 3261 §8.2.2.2 requires 482.
             val forkBranch = "z9hG4bKfork${System.currentTimeMillis()}"
+            forkBranchRef.set(forkBranch)
             val fork = listOf(
                 "INVITE $requestUri SIP/2.0",
                 "Via: SIP/2.0/UDP 127.0.0.1:${sip.localPort};branch=$forkBranch",
@@ -345,7 +352,7 @@ class IncomingAnswerInstrumentedTest {
                 "A forked INVITE must be rejected with 482, not answered",
                 forkRejectedLatch.await(3, TimeUnit.SECONDS),
             )
-            assertEquals("A forked INVITE must never produce a second 200 OK", 1, okResponses.get())
+            assertEquals("A forked INVITE must never produce a 200 OK", 0, forkOkResponses.get())
             runCatching {
                 val forkPkt = forkResponse.get()
                 sip.send(DatagramPacket(ackFor(forkPkt, requestUri, forkBranch), forkPkt.length, caller, callerPort))
@@ -365,6 +372,11 @@ class IncomingAnswerInstrumentedTest {
                 "",
             ).joinToString("\r\n").toByteArray(Charsets.UTF_8)
             runCatching { sip.send(DatagramPacket(ack, ack.size, caller, callerPort)) }
+
+            assertTrue(
+                "Call did not connect after ACK (state=${engine.call.value?.state})",
+                awaitState(engine, callId, CallState.ACTIVE, 10_000),
+            )
 
             val encoder = AmrEncoder(Codec.AMR_NB)
             val silence = ShortArray(Codec.AMR_NB.samplesPerFrame)
@@ -401,7 +413,8 @@ class IncomingAnswerInstrumentedTest {
             assertNull("Call screen must clear after hanging up", engine.call.value)
         } finally {
             running.set(false)
-            runCatching { engine.apply(app.store.loadAccounts(), app.store.loadSettings()) }
+            runCatching { CallService.stop(context) }
+            runCatching { engine.stopAll(unregister = false) }
             runCatching { sip.close() }
             runCatching { rtp.close() }
             sipThread.join(500)

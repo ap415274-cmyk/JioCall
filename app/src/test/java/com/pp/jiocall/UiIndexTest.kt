@@ -87,5 +87,6 @@ class UiIndexTest {
         assertTrue(items[0].hasMissed)
         assertTrue(items[0].hasRecording)
         assertEquals(recFile, items[0].recordingPath)
+        assertEquals(1, items[0].recordedCount)
     }
 }

@@ -24,7 +24,11 @@ class VideoEngineHandoverInstrumentedTest {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as App
         val store = app.store
         val account = store.loadAccounts().firstOrNull { it.isUsable() }
-            ?: throw AssertionError("No provisioned account in the app")
+        org.junit.Assume.assumeNotNull(
+            "Requires a provisioned JioFiber SIP account on device",
+            account,
+        )
+        account!!
         app.engine.apply(store.loadAccounts(), store.loadSettings())
         runBlocking { app.engine.ensureHealthyRegistrationAndWait(forceProbe = true) }
         val reg = app.engine.statuses.value[account.id]?.state

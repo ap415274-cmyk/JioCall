@@ -220,8 +220,6 @@ class SipEngine(private val context: Context, private val store: Store) {
             // Do contact lookup, FGS promotion, and socket setup outside lock so
             // concurrent hangup / onIncoming / registration callbacks are never blocked.
             agent.setSpeaker(selectedSpeaker)
-            val preDialName = com.pp.jiocall.data.PhoneUtils.resolveName(number, contacts) ?: number
-            CallService.showOngoing(context, preDialName.ifEmpty { "Call" }, "Dialing…", 0L, false, selectedSpeaker)
 
             val call = agent.dial(number, video) ?: run {
                 val appLabel = runCatching { context.getString(com.pp.jiocall.R.string.app_name) }.getOrNull() ?: "JioCall"
@@ -250,7 +248,9 @@ class SipEngine(private val context: Context, private val store: Store) {
                 publish(call)
             }
             scope.launch(Dispatchers.IO) {
-                ToneGenerator.applyCommunicationRoute(context, selectedSpeaker)
+                if (call.media != null) {
+                    ToneGenerator.applyCommunicationRoute(context, selectedSpeaker)
+                }
                 updateProximityLock()
             }
             val callerName = call.remoteName.ifEmpty { call.remoteNumber.ifEmpty { "Call" } }
@@ -292,6 +292,16 @@ class SipEngine(private val context: Context, private val store: Store) {
     }
 
     fun answerWaiting() {
+        val pausedCall = synchronized(lock) {
+            val waiting = secondary ?: return
+            if (waiting.outgoing || waiting.answered || waiting.answering || waiting.state != CallState.RINGING) return
+            if (agentFor(waiting) == null) return
+            active?.takeIf { it.answered }
+        }
+        // Pause media outside the engine lock: PjCallHandle.pauseAudioRouting takes its own lock.
+        if (pausedCall != null) {
+            pausedCall.onNativeMediaPause?.invoke() ?: pausedCall.media?.pauseMedia()
+        }
         synchronized(lock) {
             val waiting = secondary ?: return
             val waitAgent = agentFor(waiting) ?: return
@@ -299,7 +309,6 @@ class SipEngine(private val context: Context, private val store: Store) {
 
             val currentActive = active
             if (currentActive != null && currentActive.answered) {
-                currentActive.onNativeMediaPause?.invoke() ?: currentActive.media?.pauseMedia()
                 agentFor(currentActive)?.setHold(currentActive, true)
                 secondary = currentActive
                 secondaryCall.value = toSnapshot(currentActive)
@@ -338,15 +347,37 @@ class SipEngine(private val context: Context, private val store: Store) {
     }
 
     fun swapCalls() {
+        val currentActive: SipCall
+        val other: SipCall
         synchronized(lock) {
-            val currentActive = active ?: return
-            val other = secondary ?: return
+            currentActive = active ?: return
+            other = secondary ?: return
             if (!currentActive.answered || !other.answered) return
-            currentActive.onNativeMediaPause?.invoke() ?: currentActive.media?.pauseMedia()
-            agentFor(currentActive)?.setHold(currentActive, true)
-            agentFor(other)?.setHold(other, false)
+        }
+        // Pause media outside the engine lock: PjCallHandle.pauseAudioRouting takes its own lock.
+        currentActive.onNativeMediaPause?.invoke() ?: currentActive.media?.pauseMedia()
+        synchronized(lock) {
+            if (active !== currentActive || secondary !== other) return
             active = other
             secondary = currentActive
+            // If a hold/unhold fails, swap back so both calls never stay unheld.
+            val revertOnFailure: (Boolean) -> Unit = { ok ->
+                if (!ok) scope.launch {
+                    synchronized(lock) {
+                        if (active === other && secondary === currentActive) {
+                            active = currentActive
+                            secondary = other
+                            agentFor(currentActive)?.setHold(currentActive, false)
+                            agentFor(other)?.setHold(other, true)
+                            publish(currentActive)
+                            secondaryCall.value = toSnapshot(other)
+                            updateProximityLock()
+                        }
+                    }
+                }
+            }
+            agentFor(currentActive)?.setHold(currentActive, true, revertOnFailure)
+            agentFor(other)?.setHold(other, false, revertOnFailure)
             publish(other)
             secondaryCall.value = toSnapshot(currentActive)
             updateProximityLock()
@@ -381,20 +412,16 @@ class SipEngine(private val context: Context, private val store: Store) {
         if (isRingingIncoming) {
             call.declinedByUser = true
             locallyDeclinedCallIds.add(call.callId)
-            active = null
-            releaseProximityLock()
             if (agent == null) {
+                active = null
+                releaseProximityLock()
                 if (this.call.value?.callId == call.callId) {
                     this.call.value = null
                 }
-            } else {
-                agent.hangup(call)
-                if (active == null && this.call.value?.callId == call.callId) {
-                    this.call.value = null
-                }
-            }
-            if (active == null) {
                 CallService.cancelCallNotification(context)
+            } else {
+                // Let onCallUpdate promote a waiting call or clear the UI after hangup.
+                agent.hangup(call)
             }
         } else if (agent == null || call.state == CallState.ENDED || call.state == CallState.FAILED) {
             active = null
@@ -678,6 +705,7 @@ class SipEngine(private val context: Context, private val store: Store) {
                 if (this.call.value?.callId == call.callId) {
                     if (wasLocallyDeclined) {
                         this.call.value = null
+                        CallService.cancelCallNotification(context)
                     } else {
                         this.call.value = toSnapshot(call)
                         val lingerMs = if (call.state == CallState.FAILED) 2_600L else 1_200L

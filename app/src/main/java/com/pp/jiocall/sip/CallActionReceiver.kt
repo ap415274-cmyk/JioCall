@@ -16,7 +16,9 @@ class CallActionReceiver : BroadcastReceiver() {
             val pending = goAsync()
             val finished = java.util.concurrent.atomic.AtomicBoolean(false)
             fun finishOnce() {
-                if (finished.compareAndSet(false, true)) pending.finish()
+                if (finished.compareAndSet(false, true)) {
+                    runCatching { pending?.finish() }
+                }
             }
             CallService.handleNotificationAction(context, action, intent, onComplete = ::finishOnce)
         } else {

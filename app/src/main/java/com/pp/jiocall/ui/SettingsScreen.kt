@@ -1,11 +1,14 @@
 package com.pp.jiocall.ui
 
+import android.Manifest
 import android.app.NotificationManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -44,6 +47,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.pp.jiocall.data.AppSettings
 import com.pp.jiocall.jio.JioRouter
+import com.pp.jiocall.sip.CallRecorder
 
 @Composable
 fun SettingsScreen(
@@ -78,6 +82,9 @@ fun SettingsScreen(
     LaunchedEffect(settings.forwardingNumber) {
         forwardingNumber = settings.forwardingNumber
     }
+    LaunchedEffect(settings.forwarding) {
+        forwarding = settings.forwarding
+    }
     LaunchedEffect(settings.customDialPlan) {
         dialPlan = settings.customDialPlan
     }
@@ -92,7 +99,6 @@ fun SettingsScreen(
         darkMode = settings.darkMode
         dnd = settings.dnd
         callWaiting = settings.callWaiting
-        forwarding = settings.forwarding
     }
 
     fun buildSettings(
@@ -109,7 +115,9 @@ fun SettingsScreen(
         isForwarding: Boolean = forwarding,
         commitDrafts: Boolean = false,
     ): AppSettings {
-        val resolvedForwardingNumber = if (commitDrafts) forwardingNumber.trim() else settings.forwardingNumber.trim()
+        // Keep the forwarding draft on every toggle so switching another option
+        // does not drop a forwarding toggle or number the user is editing.
+        val resolvedForwardingNumber = forwardingNumber.trim()
         return AppSettings(
             audioCodecs = if (commitDrafts) codecs else settings.audioCodecs,
             speakerphone = speaker,
@@ -122,6 +130,8 @@ fun SettingsScreen(
             darkMode = isDarkMode,
             dnd = isDnd,
             callWaiting = isCallWaiting,
+            // Do not persist forwarding ON without a number; keep the local toggle
+            // draft so the user can type the number and tap Save.
             forwarding = isForwarding && resolvedForwardingNumber.isNotBlank(),
             forwardingNumber = resolvedForwardingNumber,
             customDialPlan = if (commitDrafts) dialPlan else settings.customDialPlan,
@@ -196,6 +206,24 @@ fun SettingsScreen(
         }
 
         SectionTitle("Call Recording")
+        var hasStoragePerm by remember {
+            mutableStateOf(CallRecorder.hasPublicStoragePermission(context))
+        }
+        val settingsLifecycle = LocalLifecycleOwner.current
+        DisposableEffect(settingsLifecycle) {
+            val obs = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    hasStoragePerm = CallRecorder.hasPublicStoragePermission(context)
+                }
+            }
+            settingsLifecycle.lifecycle.addObserver(obs)
+            onDispose { settingsLifecycle.lifecycle.removeObserver(obs) }
+        }
+        val legacyStorageLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission(),
+        ) { granted ->
+            hasStoragePerm = granted || CallRecorder.hasPublicStoragePermission(context)
+        }
         ToggleCard {
             ToggleRow(
                 "Auto-record calls",
@@ -206,7 +234,44 @@ fun SettingsScreen(
                 onSave(buildSettings(recordCalls = it))
             }
         }
-        Hint("Recordings are saved locally as standard 16-bit PCM WAV files. 100% private — zero audio or beeps sent over the wire.")
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            onClick = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val perApp = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                        data = Uri.fromParts("package", context.packageName, null)
+                    }
+                    runCatching { context.startActivity(perApp) }.onFailure {
+                        runCatching {
+                            context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        }.onFailure {
+                            Toast.makeText(context, "Open App info > Permissions to allow file access", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    legacyStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            },
+        ) {
+            Column(Modifier.padding(14.dp)) {
+                Text("Call recording folder (Music/JioCall)", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = if (hasStoragePerm) {
+                        "File manager access allowed — recordings save directly in Music/JioCall"
+                    } else {
+                        "Permission required — tap to allow File manager access for Music/JioCall"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (hasStoragePerm) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+        Hint("Recordings are saved as standard 16-bit PCM WAV files in Music/JioCall with contact/number, date & time. 100% private — zero audio or beeps sent over the wire.")
 
         SectionTitle("Call Features & Rules")
         ToggleCard {

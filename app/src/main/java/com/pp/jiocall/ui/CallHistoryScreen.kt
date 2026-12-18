@@ -48,9 +48,11 @@ import com.pp.jiocall.R
 import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.GooglePhoneColors
 import com.pp.jiocall.data.PhoneUtils
+import com.pp.jiocall.sip.CallRecorder
 import com.pp.jiocall.ui.components.ContactActions
+import com.pp.jiocall.ui.components.ContactAvatar
+import com.pp.jiocall.ui.components.InlineRecordingPlayerBar
 import com.pp.jiocall.ui.components.RecordingPlaybackController
-import com.pp.jiocall.ui.components.formatPlaybackTime
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -90,6 +92,7 @@ private fun fullTimestamp(startedAt: Long, now: Long = System.currentTimeMillis(
 private enum class HistoryFilter(val label: String) {
     ALL("All calls"),
     MISSED("Missed"),
+    RECORDED("Recorded"),
 }
 
 /**
@@ -106,6 +109,7 @@ fun CallHistoryScreen(
     playback: RecordingPlaybackController,
     onCall: () -> Unit,
     onDismiss: () -> Unit,
+    photoUri: String? = null,
     onVideoCall: (() -> Unit)? = null,
     onDeleteEntry: ((CallLogEntry) -> Unit)? = null,
 ) {
@@ -122,11 +126,17 @@ fun CallHistoryScreen(
     BackHandler(enabled = pendingDelete == null) { onDismiss() }
 
     val missedCount = remember(history) { history.count { it.missed } }
+    val recordedCount = remember(history, playback.availableRecordings) {
+        history.count { it.recordingPath != null && it.recordingPath in playback.availableRecordings }
+    }
     val totalTalkSeconds = remember(history) { history.sumOf { it.durationSeconds } }
-    val visible = remember(history, filter) {
+    val visible = remember(history, filter, playback.availableRecordings) {
         when (filter) {
             HistoryFilter.ALL -> history
             HistoryFilter.MISSED -> history.filter { it.missed }
+            HistoryFilter.RECORDED -> history.filter {
+                it.recordingPath != null && it.recordingPath in playback.availableRecordings
+            }
         }
     }
     val now = remember(history) { System.currentTimeMillis() }
@@ -148,14 +158,20 @@ fun CallHistoryScreen(
                     .padding(start = 8.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = onDismiss, modifier = Modifier.size(42.dp)) {
+                IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp)) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Back",
                         tint = GooglePhoneColors.textPrimary(isDark),
                     )
                 }
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
+                ContactAvatar(
+                    name = title.ifBlank { formattedNumber.ifBlank { "Unknown" } },
+                    photoUri = photoUri,
+                    size = 38.dp,
+                )
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = title.ifBlank { formattedNumber.ifBlank { "Unknown" } },
@@ -236,6 +252,14 @@ fun CallHistoryScreen(
                         label = "Talk time",
                         isDark = isDark,
                     )
+                    if (recordedCount > 0) {
+                        SummaryStat(
+                            value = recordedCount.toString(),
+                            label = "Recorded",
+                            isDark = isDark,
+                            valueColor = GooglePhoneColors.highlight(isDark),
+                        )
+                    }
                 }
             }
 
@@ -249,6 +273,7 @@ fun CallHistoryScreen(
                     val count = when (option) {
                         HistoryFilter.ALL -> history.size
                         HistoryFilter.MISSED -> missedCount
+                        HistoryFilter.RECORDED -> recordedCount
                     }
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -281,7 +306,11 @@ fun CallHistoryScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = if (filter == HistoryFilter.MISSED) "No missed calls" else "No calls yet",
+                            text = when (filter) {
+                                HistoryFilter.MISSED -> "No missed calls"
+                                HistoryFilter.RECORDED -> "No recorded calls"
+                                HistoryFilter.ALL -> "No calls yet"
+                            },
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = GooglePhoneColors.textPrimary(isDark),
@@ -289,42 +318,17 @@ fun CallHistoryScreen(
                     }
                 }
             } else {
-                val playingHere = visible.any { it.recordingPath != null && it.recordingPath == playback.playingPath }
-                if (playingHere) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                    ) {
-                        val total = playback.durationMs.coerceAtLeast(1)
-                        val livePos = playback.positionMs.coerceIn(0, total)
-                        var draggingPos by remember(playback.playingPath) { mutableStateOf<Float?>(null) }
-                        val shownPos = (draggingPos?.toInt() ?: livePos).coerceIn(0, total)
-                        androidx.compose.material3.Slider(
-                            value = shownPos.toFloat(),
-                            onValueChange = { draggingPos = it },
-                            onValueChangeFinished = {
-                                draggingPos?.let { playback.seekTo(it.toInt()) }
-                                draggingPos = null
-                            },
-                            valueRange = 0f..total.toFloat(),
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = formatPlaybackTime(shownPos),
-                                fontSize = 11.sp,
-                                color = GooglePhoneColors.textSecondary(isDark),
-                            )
-                            Text(
-                                text = formatPlaybackTime(total),
-                                fontSize = 11.sp,
-                                color = GooglePhoneColors.textSecondary(isDark),
-                            )
-                        }
-                    }
+                val activeHere = playback.playingPath?.takeIf { path ->
+                    visible.any { it.recordingPath == path }
+                }
+                if (activeHere != null) {
+                    InlineRecordingPlayerBar(
+                        playingPath = activeHere,
+                        isDark = isDark,
+                        playback = playback,
+                        onShare = { ContactActions.shareRecording(context, activeHere) },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
                 }
 
                 // Date-grouped list
@@ -399,8 +403,8 @@ private fun HeaderAction(
 ) {
     Box(
         modifier = Modifier
-            .padding(start = 4.dp)
-            .size(40.dp)
+            .padding(start = 2.dp)
+            .size(36.dp)
             .clip(CircleShape)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -409,7 +413,7 @@ private fun HeaderAction(
             painter = painterResource(iconRes),
             contentDescription = description,
             tint = tint,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(19.dp),
         )
     }
 }
@@ -445,13 +449,14 @@ private fun HistoryRow(
     canDelete: Boolean,
     onDelete: () -> Unit,
 ) {
-    val glyph = when {
-        item.missed -> "✕"
-        item.outgoing -> "↗"
-        else -> "↙"
+    val context = LocalContext.current
+    val dirIconRes = when {
+        item.missed -> R.drawable.ic_call_missed
+        item.outgoing -> R.drawable.ic_call_made
+        else -> R.drawable.ic_call_received
     }
     val glyphColor = when {
-        item.missed -> Color(0xFFE53935)
+        item.missed -> if (isDark) Color(0xFFF28B82) else Color(0xFFD93025)
         item.outgoing -> GooglePhoneColors.highlight(isDark)
         else -> GooglePhoneColors.CallGreen
     }
@@ -469,7 +474,10 @@ private fun HistoryRow(
             .clip(RoundedCornerShape(16.dp)),
         shape = RoundedCornerShape(16.dp),
         color = GooglePhoneColors.surfaceElevated(isDark),
-        border = BorderStroke(1.dp, GooglePhoneColors.cardBorder(isDark)),
+        border = BorderStroke(
+            1.dp,
+            if (isPlaying) GooglePhoneColors.highlight(isDark).copy(alpha = 0.45f) else GooglePhoneColors.cardBorder(isDark),
+        ),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -485,11 +493,11 @@ private fun HistoryRow(
                         .background(glyphColor.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = glyph,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = glyphColor,
+                    Icon(
+                        painter = painterResource(dirIconRes),
+                        contentDescription = typeLabel,
+                        tint = glyphColor,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 Spacer(Modifier.width(12.dp))
@@ -504,7 +512,7 @@ private fun HistoryRow(
                         },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
-                        color = if (item.missed) Color(0xFFE53935) else GooglePhoneColors.textPrimary(isDark),
+                        color = if (item.missed) glyphColor else GooglePhoneColors.textPrimary(isDark),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -523,19 +531,6 @@ private fun HistoryRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (recPath != null) {
-                    IconButton(
-                        onClick = { playback.toggle(recPath) },
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            painter = painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play_arrow),
-                            contentDescription = if (isPlaying) "Stop recording" else "Play recording",
-                            tint = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
-                }
                 if (canDelete) {
                     IconButton(
                         onClick = onDelete,
@@ -547,6 +542,83 @@ private fun HistoryRow(
                             tint = GooglePhoneColors.textSecondary(isDark),
                             modifier = Modifier.size(18.dp),
                         )
+                    }
+                }
+            }
+            if (recPath != null) {
+                val recTitle = remember(recPath) { CallRecorder.recordingDisplayName(context, recPath) }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { playback.toggle(recPath) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = GooglePhoneColors.chipBg(isDark),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPlaying) GooglePhoneColors.highlight(isDark).copy(alpha = 0.5f) else GooglePhoneColors.cardBorder(isDark),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isPlaying) Color(0xFFD32F2F).copy(alpha = 0.16f)
+                                    else GooglePhoneColors.highlight(isDark).copy(alpha = 0.16f),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play_arrow),
+                                contentDescription = if (isPlaying) "Stop recording" else "Play recording",
+                                tint = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(9.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_graphic_eq),
+                                    contentDescription = null,
+                                    tint = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (isPlaying) "Playing recording" else "Call recording",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isPlaying) Color(0xFFD32F2F) else GooglePhoneColors.highlight(isDark),
+                                )
+                            }
+                            Text(
+                                text = recTitle,
+                                fontSize = 11.sp,
+                                color = GooglePhoneColors.textSecondary(isDark),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = { ContactActions.shareRecording(context, recPath) },
+                            modifier = Modifier.size(30.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_share),
+                                contentDescription = "Share recording",
+                                tint = GooglePhoneColors.highlight(isDark),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                 }
             }

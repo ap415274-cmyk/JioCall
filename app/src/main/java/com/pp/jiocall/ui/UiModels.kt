@@ -73,6 +73,7 @@ data class RecentsItemUi(
     /** True only when the newest call in this group was missed (used for row color/icon). */
     val latestMissed: Boolean = entry.missed,
     val recordingPath: String? = entry.recordingPath,
+    val recordedCount: Int = 0,
 )
 
 /**
@@ -168,10 +169,11 @@ internal object UiIndexBuilder {
             val bucket = entry.dayBucket(nowMs)
             val isFirstInBucket = bucket != lastBucket
             lastBucket = bucket
-            val latestRecordingPath = history.firstOrNull { h ->
+            val recordedMatches = history.filter { h ->
                 val p = h.recordingPath
                 p != null && p in availableRecordings
-            }?.recordingPath
+            }
+            val latestRecordingPath = recordedMatches.firstOrNull()?.recordingPath
             val hasRec = latestRecordingPath != null
             val hasMissed = history.any { it.missed }
             val numKey = entry.number.trim()
@@ -202,6 +204,7 @@ internal object UiIndexBuilder {
                 hasMissed = hasMissed,
                 latestMissed = entry.missed,
                 recordingPath = latestRecordingPath,
+                recordedCount = recordedMatches.size,
             )
         }
     }

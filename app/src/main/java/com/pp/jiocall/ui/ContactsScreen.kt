@@ -7,10 +7,15 @@ import android.provider.ContactsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -72,8 +77,10 @@ import com.pp.jiocall.data.CallLogEntry
 import com.pp.jiocall.data.ContactItem
 import com.pp.jiocall.data.GooglePhoneColors
 import com.pp.jiocall.sip.AccountStatus
+import com.pp.jiocall.ui.components.ContactActions
 import com.pp.jiocall.ui.components.ContactAvatar
 import com.pp.jiocall.ui.components.ExpandableContactActions
+import com.pp.jiocall.ui.components.InlineRecordingPlayerBar
 import com.pp.jiocall.ui.components.RecordingPlaybackController
 import com.pp.jiocall.ui.components.rememberRecordingPlaybackController
 import kotlinx.coroutines.Dispatchers
@@ -386,7 +393,9 @@ fun ContactsScreen(
                     LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 88.dp),
+                    contentPadding = PaddingValues(
+                        bottom = if (playback.playingPath != null && historyKey == null) 144.dp else 88.dp,
+                    ),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     items(
@@ -495,12 +504,24 @@ fun ContactsScreen(
                                     }
                                 }
 
+                                val latestRecPath = row.matchingHistory.firstOrNull { entry ->
+                                    val p = entry.recordingPath
+                                    p != null && p in playback.availableRecordings
+                                }?.recordingPath
+                                val isPlayingRec = latestRecPath != null && playback.playingPath == latestRecPath
+
                                 ExpandableContactActions(
                                     visible = isExpanded,
                                     number = contact.number,
                                     isDark = isDark,
                                     recentCount = row.recentCount,
                                     whatsAppEnabled = row.whatsAppEnabled,
+                                    recordingPath = latestRecPath,
+                                    isRecordingPlaying = isPlayingRec,
+                                    onToggleRecording = latestRecPath?.let { path -> { playback.toggle(path) } },
+                                    onShareRecording = latestRecPath?.let { path ->
+                                        { ContactActions.shareRecording(context, path) }
+                                    },
                                     onShowAllRecents = {
                                         historyKey = row.key
                                         historyFallbackName = contact.name
@@ -524,6 +545,25 @@ fun ContactsScreen(
                     }
                 }
             }
+            }
+        }
+
+        val contactsPlayingPath = playback.playingPath
+        AnimatedVisibility(
+            visible = contactsPlayingPath != null && historyKey == null,
+            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(tween(180)),
+            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 16.dp, end = 88.dp, bottom = 14.dp),
+        ) {
+            if (contactsPlayingPath != null) {
+                InlineRecordingPlayerBar(
+                    playingPath = contactsPlayingPath,
+                    isDark = isDark,
+                    playback = playback,
+                    onShare = { ContactActions.shareRecording(context, contactsPlayingPath) },
+                )
             }
         }
 
@@ -571,6 +611,7 @@ fun ContactsScreen(
                     onDial(liveNumber)
                 },
                 onDismiss = { clearHistory() },
+                photoUri = liveRow?.contact?.photoUri,
                 onVideoCall = onVideoCall?.let { videoDial ->
                     {
                         playback.stop()

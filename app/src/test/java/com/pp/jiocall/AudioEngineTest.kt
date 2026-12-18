@@ -299,4 +299,79 @@ class AudioEngineTest {
         assertEquals(0L, jb.totalTrimmed)
         assertEquals(0L, jb.totalLost)
     }
+
+    @Test
+    fun callRecorderBuildsStandardNamedWavFilenameWithDateAndTime() {
+        val ts = 1_797_521_951_000L // deterministic timestamp
+        val expectedStamp = java.text.SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", java.util.Locale.US)
+            .format(java.util.Date(ts))
+        val namedOut = CallRecorder.buildRecordingFileName(
+            remoteNumber = "+919876543210",
+            remoteName = "Amit/Sharma:*?",
+            outgoing = true,
+            timestampMs = ts,
+        )
+        assertEquals("Call recording Amit Sharma (Outgoing) $expectedStamp.wav", namedOut)
+
+        val numberOnlyIn = CallRecorder.buildRecordingFileName(
+            remoteNumber = "198",
+            remoteName = "",
+            outgoing = false,
+            timestampMs = ts,
+        )
+        assertEquals("Call recording 198 (Incoming) $expectedStamp.wav", numberOnlyIn)
+    }
+
+    @Test
+    fun callRecorderAppendsResumedWavSegmentsIntoSingleValidFile() {
+        val dir = kotlin.io.path.createTempDirectory("rec-merge-test").toFile()
+        try {
+            val baseFile = java.io.File(dir, "base.wav")
+            val r1 = CallRecorder(baseFile, 16_000)
+            assertTrue(r1.start())
+            val frame1 = ShortArray(320) { 1_000 }
+            repeat(5) {
+                r1.writeRx(frame1)
+                r1.writeTx(ShortArray(320))
+            }
+            assertNotNull(r1.stop())
+            val baseLenAfterFirst = baseFile.length()
+            assertTrue(baseLenAfterFirst > 44L)
+
+            val segFile = CallRecorder.createSegmentFile(baseFile)
+            val r2 = CallRecorder(segFile, 16_000)
+            assertTrue(r2.start())
+            val frame2 = ShortArray(320) { 2_000 }
+            repeat(5) {
+                r2.writeRx(frame2)
+                r2.writeTx(ShortArray(320))
+            }
+            assertNotNull(r2.stop())
+            val segDataLen = segFile.length() - 44L
+            assertTrue(segDataLen > 0L)
+
+            val merged = CallRecorder.appendWavSegment(baseFile, segFile)
+            assertEquals(baseFile, merged)
+            assertTrue(!segFile.exists())
+            assertEquals(baseLenAfterFirst + segDataLen, baseFile.length())
+
+            // Verify patched RIFF and data chunk sizes inside the 44-byte WAV header
+            val hdr = java.io.RandomAccessFile(baseFile, "r").use { raf ->
+                ByteArray(44).also { raf.readFully(it) }
+            }
+            val bb = java.nio.ByteBuffer.wrap(hdr).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val totalDataBytes = (baseFile.length() - 44L).toInt()
+            assertEquals(totalDataBytes + 36, bb.getInt(4))
+            assertEquals(totalDataBytes, bb.getInt(40))
+
+            // Empty segment leaves base file intact
+            val emptySeg = CallRecorder.createSegmentFile(baseFile)
+            emptySeg.writeBytes(CallRecorder.buildWavHeader(0L, 16_000))
+            CallRecorder.appendWavSegment(baseFile, emptySeg)
+            assertTrue(!emptySeg.exists())
+            assertEquals(baseLenAfterFirst + segDataLen, baseFile.length())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
