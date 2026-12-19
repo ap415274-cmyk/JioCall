@@ -482,8 +482,9 @@ class App : Application() {
             ?: return@withLock Result.failure(JioException("This account is not linked to a router"))
         val status = engine.statuses.value[current.id]
         val sip5xx = status?.code in setOf(502, 503, 504)
+        val allowTempFallback = sip5xx || status?.code in setOf(401, 403, 407)
         return@withLock runCatching {
-            val outcome = performRenewal(current, provisioning, sip5xxFailed = sip5xx)
+            val outcome = performRenewal(current, provisioning, allowTempFallback = allowTempFallback)
             if (sip5xx) engine.recycleIdleTransports()
             saveRenewal(current.id, outcome)
                 ?: throw JioException("This account was removed")
@@ -539,8 +540,9 @@ class App : Application() {
 
                 val sip5xx = status?.code in setOf(502, 503, 504) ||
                     (fromRegFailure && (status == null || status.state == RegState.REGISTERING))
+                val allowTempFallback = sip5xx || (fromRegFailure && force)
                 try {
-                    val outcome = performRenewal(account, provisioning, sip5xxFailed = sip5xx)
+                    val outcome = performRenewal(account, provisioning, allowTempFallback = allowTempFallback)
                     if (sip5xx) {
                         engine.recycleIdleTransports()
                     }
@@ -573,9 +575,9 @@ class App : Application() {
     private suspend fun performRenewal(
         account: Account,
         provisioning: Provisioning,
-        sip5xxFailed: Boolean,
+        allowTempFallback: Boolean,
     ): RenewalOutcome {
-        val renewed = renewWithFallback(account, provisioning, sip5xxFailed)
+        val renewed = renewWithFallback(account, provisioning, allowTempFallback)
         val completedAt = System.currentTimeMillis() / 1000
         lastRenewSuccessAt[account.id] = completedAt
         refused4xxUntil.remove(account.id)
@@ -623,7 +625,7 @@ class App : Application() {
     private suspend fun renewWithFallback(
         account: Account,
         provisioning: Provisioning,
-        sip5xxFailed: Boolean,
+        allowTempFallback: Boolean,
     ): RenewedCredentials {
         val now = System.currentTimeMillis() / 1000
         val recentPermRenew = lastPermanentRenewAt[account.id]?.let { now - it in 10L..180L } == true
@@ -631,7 +633,7 @@ class App : Application() {
             val (host, credentials) = withContext(Dispatchers.IO) {
                 jio.renewCredentialsAtAnyHost(provisioning.router, deviceName, provisioning.mode)
             }
-            if (provisioning.mode == JioMode.PERMANENT && sip5xxFailed && recentPermRenew) {
+            if (provisioning.mode == JioMode.PERMANENT && allowTempFallback && recentPermRenew) {
                 val tempAttempt = runCatching {
                     withContext(Dispatchers.IO) {
                         jio.renewCredentialsAtAnyHost(provisioning.router, deviceName, JioMode.TEMPORARY)
@@ -640,7 +642,7 @@ class App : Application() {
                 if (tempAttempt != null && tempAttempt.second != credentials) {
                     Log.w(
                         "JioCallApp",
-                        "Permanent credentials for ${account.title()} repeatedly failed with 5xx; switching to temporary credentials via ${tempAttempt.first}",
+                        "Permanent credentials for ${account.title()} repeatedly failed; switching to temporary credentials via ${tempAttempt.first}",
                     )
                     return RenewedCredentials(tempAttempt.first, tempAttempt.second, JioMode.TEMPORARY)
                 }

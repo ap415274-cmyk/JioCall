@@ -198,7 +198,14 @@ internal class CallAudioController(
                 return
             }
             val activeType = am.communicationDevice?.type
-            if (activeType != expectedType && !isExternalCommDeviceType(activeType ?: -1)) return
+            val hasEarpiece = runCatching {
+                am.availableCommunicationDevices.any { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+            }.getOrDefault(true)
+            val routeMatches = activeType == expectedType ||
+                isExternalCommDeviceType(activeType ?: -1) ||
+                (!hasEarpiece && activeType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) ||
+                (!speakerOn && activeType == null)
+            if (!routeMatches) return
         }
         val alreadyBoosted = if (speakerOn) boostedSpeakerVolume else boostedEarpieceVolume
         if (alreadyBoosted) return
@@ -206,8 +213,8 @@ internal class CallAudioController(
         runCatching {
             val maxVoice = am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL)
             val curVoice = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
-            val targetVoice = (maxVoice * 0.75f).roundToInt().coerceIn(1, maxVoice.coerceAtLeast(1))
-            val minComfortVoice = (maxVoice * 0.5f).roundToInt()
+            val targetVoice = (maxVoice * 0.85f).roundToInt().coerceIn(1, maxVoice.coerceAtLeast(1))
+            val minComfortVoice = (maxVoice * 0.6f).roundToInt()
             if (maxVoice > 0 && curVoice < minComfortVoice) {
                 am.setStreamVolume(AudioManager.STREAM_VOICE_CALL, targetVoice, 0)
                 Log.i(TAG, "Boosted STREAM_VOICE_CALL from $curVoice to $targetVoice (speaker=$speakerOn)")

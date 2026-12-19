@@ -89,6 +89,10 @@ import org.pjsip.pjsua2.Account as PjAccount
  */
 internal object PjsipRuntime {
     private const val TAG = "PjsipRuntime"
+    // Incoming remote-voice (RX) boost on the call's conference bridge slot.
+    // TX remains strictly at 1.0f so outgoing mic volume is unchanged.
+    internal const val RX_GAIN_EARPIECE = 1.5f
+    internal const val RX_GAIN_SPEAKER = 1.8f
 
     /**
      * True: `jniLibs/libpjsua2.so` is the jf-landline build, whose pjmedia is
@@ -970,6 +974,9 @@ internal class PjsipAccountSession(
                         }
                     }
                     if (account.hideCid) {
+                        // Match RusTone mod.rs:703: apply Anonymous From only on outgoing INVITE,
+                        // never on REGISTER (which triggers 403 Forbidden on SIP/IMS servers).
+                        prm.txOption.localUri = "\"Anonymous\" <sip:anonymous@anonymous.invalid>"
                         prm.txOption.headers.add(
                             SipHeader().apply {
                                 hName = "Privacy"
@@ -1285,10 +1292,12 @@ internal class PjsipAccountSession(
                 val accCfg = AccountConfig()
                 val display = cfgAccount.displayName.trim()
                 val baseUri = cfgAccount.sipUri()
-                accCfg.idUri = when {
-                    cfgAccount.hideCid -> "<sip:anonymous@anonymous.invalid>"
-                    display.isNotEmpty() -> "\"$display\" <$baseUri>"
-                    else -> "<$baseUri>"
+                // Always register with the real identity URI (matching RusTone config.rs:207);
+                // hideCid is applied per-INVITE via SipTxOption.localUri + Privacy: id.
+                accCfg.idUri = if (display.isNotEmpty()) {
+                    "\"$display\" <$baseUri>"
+                } else {
+                    "<$baseUri>"
                 }
 
                 val trSuffix = transportSuffix(cfgAccount.transport)
@@ -1457,6 +1466,26 @@ internal class PjsipAccountSession(
         dispatchCallback { onRegistration(state, reason, code) }
     }
 
+    /**
+     * Triggers an out-of-band Jio router credential renewal on auth/proxy failures
+     * (401/403/407/502/503/504) from either REGISTER or an outgoing pre-answer INVITE,
+     * rate-limited so bursts never hammer the router.
+     */
+    private fun requestCredentialRefreshIfNeeded(code: Int): Boolean {
+        if (account.provisioning == null) return false
+        if (code != 401 && code != 403 && code != 407 && code != 502 && code != 503 && code != 504) {
+            return false
+        }
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastCredRefreshRequestAtMs < 20_000L) return false
+        lastCredRefreshRequestAtMs = nowMs
+        val forceRefresh = code == 401 || code == 403 || code == 407
+        scope.launch {
+            runCatching { onCredentialRefreshRequested?.invoke(account.id, forceRefresh) }
+        }
+        return true
+    }
+
     private inner class InnerAccount : PjAccount() {
         override fun delete() {
             if (PjsipRuntime.withEndpoint { super.delete() } == null) {
@@ -1488,8 +1517,6 @@ internal class PjsipAccountSession(
                 }
                 code >= 300 && account.provisioning != null &&
                     (code == 401 || code == 403 || code == 407 || code == 502 || code == 503 || code == 504) -> {
-                    val nowMs = System.currentTimeMillis()
-                    val allowRefresh = nowMs - lastCredRefreshRequestAtMs >= 20_000L
                     val text = if (reason.isNullOrBlank()) {
                         "Registration failed (SIP $code)"
                     } else {
@@ -1499,13 +1526,7 @@ internal class PjsipAccountSession(
                     // ensureHealthyRegistration() can act; a REGISTERING state
                     // would hide the failure from them.
                     publishReg(RegState.FAILED, text, code)
-                    if (allowRefresh) {
-                        lastCredRefreshRequestAtMs = nowMs
-                        val forceRefresh = code == 401 || code == 403 || code == 407
-                        scope.launch {
-                            runCatching { onCredentialRefreshRequested?.invoke(account.id, forceRefresh) }
-                        }
-                    }
+                    requestCredentialRefreshIfNeeded(code)
                 }
                 code >= 300 -> publishReg(
                     RegState.FAILED,
@@ -1876,8 +1897,12 @@ internal class PjsipAccountSession(
                 pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> {
                     ToneGenerator.stopRingback()
                     sipCall.failureCode = code
+                    val refreshTriggered = sipCall.outgoing &&
+                        sipCall.startedAt == 0L &&
+                        requestCredentialRefreshIfNeeded(code)
                     val endReason = if (code >= 400 && code != 487) {
-                        "Call failed ($code ${reason.ifEmpty { "Ended" }})"
+                        val base = "Call failed ($code ${reason.ifEmpty { "Ended" }})"
+                        if (refreshTriggered) "$base — refreshing credentials" else base
                     } else {
                         reason.ifEmpty { "Call ended" }
                     }
@@ -2182,7 +2207,9 @@ internal class PjsipAccountSession(
             if (playDev != null) {
                 runCatching {
                     callAud.startTransmit(playDev)
-                    playDev.adjustRxLevel(1.0f)
+                    // Slot 0 adjustTxLevel controls playback output toward the Android speaker/earpiece;
+                    // keep it at unity and apply per-call remote-voice RX gain on callAud below.
+                    playDev.adjustTxLevel(1.0f)
                 }
             }
             if (capDev != null && !sipCall.muted) {
@@ -2324,14 +2351,14 @@ internal class PjsipAccountSession(
             PjsipRuntime.withEndpoint { ep ->
                 val callAud = findCallAudioMedia() ?: return@withEndpoint
                 val adm = ep.audDevManager()
-                val capDev = runCatching { adm.captureDevMedia }.getOrNull() ?: return@withEndpoint
-                if (sipCall.muted || sipCall.onHold) {
-                    if (micTransmitting) {
-                        runCatching { capDev.stopTransmit(callAud) }
-                    }
-                    micTransmitting = false
-                } else {
-                    if (!micTransmitting && sipCall.state != CallState.ENDED && sipCall.state != CallState.FAILED) {
+                val capDev = runCatching { adm.captureDevMedia }.getOrNull()
+                if (capDev != null) {
+                    if (sipCall.muted || sipCall.onHold) {
+                        if (micTransmitting) {
+                            runCatching { capDev.stopTransmit(callAud) }
+                        }
+                        micTransmitting = false
+                    } else if (!micTransmitting && sipCall.state != CallState.ENDED && sipCall.state != CallState.FAILED) {
                         runCatching {
                             capDev.startTransmit(callAud)
                             micTransmitting = true
@@ -2340,6 +2367,9 @@ internal class PjsipAccountSession(
                             micTransmitting = false
                         }
                     }
+                }
+                // Always update RX speaker/earpiece gain even when muted or in speaker-only mode.
+                if (sipCall.state != CallState.ENDED && sipCall.state != CallState.FAILED && !sipCall.onHold) {
                     applyVolumeLevels(callAud, capDev)
                 }
             }
@@ -2376,11 +2406,15 @@ internal class PjsipAccountSession(
         }
 
         private fun applyVolumeLevels(callAud: AudioMedia, capDev: AudioMedia?) {
-            // Keep unity (1.0f) gain across capture and call bridge: stacking >1.0x multipliers
-            // clips PCM peaks into harsh distortion/jitter and amplifies speakerphone echo.
+            // Keep TX (mic -> remote) strictly at unity 1.0f: outgoing voice already has clean
+            // hardware AGC volume, and boosting TX clips AMR PCM or amplifies speakerphone echo.
+            runCatching { capDev?.adjustRxLevel(1.0f) }
             runCatching { capDev?.adjustTxLevel(1.0f) }
             runCatching { callAud.adjustTxLevel(1.0f) }
-            runCatching { callAud.adjustRxLevel(1.0f) }
+            // Boost remote caller's voice (callAud -> conference bridge -> our speaker/earpiece),
+            // matching RusTone's pjsua_conf_adjust_rx_level(slot, speaker) slot in calls.rs:463.
+            val rxGain = if (currentSpeaker) PjsipRuntime.RX_GAIN_SPEAKER else PjsipRuntime.RX_GAIN_EARPIECE
+            runCatching { callAud.adjustRxLevel(rxGain) }
         }
 
         @Synchronized
