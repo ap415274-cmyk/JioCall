@@ -19,8 +19,9 @@ import kotlin.math.tanh
  */
 internal object AudioGain {
     const val MIC = 1.0f
-    const val EARPIECE = 1.0f
-    const val SPEAKER = 1.35f
+    // Remote-voice playback boost, matching PjsipRuntime RX gains (1.5x earpiece, 1.8x speaker).
+    const val EARPIECE = 1.5f
+    const val SPEAKER = 1.8f
 
     private const val SOFT_KNEE_START = 24_000f
     private const val SOFT_KNEE_HEADROOM = 32_767f - SOFT_KNEE_START

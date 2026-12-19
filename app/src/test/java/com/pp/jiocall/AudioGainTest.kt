@@ -33,8 +33,8 @@ class AudioGainTest {
     @Test
     fun speakerGainExceedsEarpieceUnity() {
         assertEquals(1.0f, AudioGain.MIC, 0.0001f)
-        assertEquals(1.0f, AudioGain.EARPIECE, 0.0001f)
-        assertTrue(AudioGain.SPEAKER > AudioGain.EARPIECE)
+        assertTrue("Remote voice must be boosted on earpiece", AudioGain.EARPIECE > 1.0f)
+        assertTrue("Speaker boost must exceed earpiece boost", AudioGain.SPEAKER > AudioGain.EARPIECE)
 
         val ear = shortArrayOf(4000)
         val spk = shortArrayOf(4000)

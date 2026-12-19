@@ -89,10 +89,10 @@ import org.pjsip.pjsua2.Account as PjAccount
  */
 internal object PjsipRuntime {
     private const val TAG = "PjsipRuntime"
-    // Incoming remote-voice (RX) boost on the call's conference bridge slot.
-    // TX remains strictly at 1.0f so outgoing mic volume is unchanged.
-    internal const val RX_GAIN_EARPIECE = 1.5f
-    internal const val RX_GAIN_SPEAKER = 1.8f
+    // Voice boost on the call's conference bridge slot for both directions:
+    // remote voice we hear (port -> bridge) and our outgoing voice (bridge -> port).
+    internal const val VOICE_GAIN_EARPIECE = 1.5f
+    internal const val VOICE_GAIN_SPEAKER = 1.8f
 
     /**
      * True: `jniLibs/libpjsua2.so` is the jf-landline build, whose pjmedia is
@@ -2207,9 +2207,10 @@ internal class PjsipAccountSession(
             if (playDev != null) {
                 runCatching {
                     callAud.startTransmit(playDev)
-                    // Slot 0 adjustTxLevel controls playback output toward the Android speaker/earpiece;
-                    // keep it at unity and apply per-call remote-voice RX gain on callAud below.
-                    playDev.adjustTxLevel(1.0f)
+                    // pjsua2 names are from the bridge's side: adjustRxLevel() -> pjsua_conf_adjust_tx_level()
+                    // (bridge -> port). Keep the playback sink (speaker/earpiece) at unity; the remote-voice
+                    // boost is applied on the call port's receive-from-port level in applyVolumeLevels().
+                    playDev.adjustRxLevel(1.0f)
                 }
             }
             if (capDev != null && !sipCall.muted) {
@@ -2223,6 +2224,13 @@ internal class PjsipAccountSession(
             }
             runCatching { adm.outputVolume = 100L }
             applyVolumeLevels(callAud, capDev)
+            val lv = runCatching { callAud.portInfo }.getOrNull()
+            // ConfPortInfo swaps the names too: txLevelAdj = rx_level_adj (port -> bridge = remote voice),
+            // rxLevelAdj = tx_level_adj (bridge -> port = our outgoing voice).
+            Log.i(
+                "JioCall",
+                "PJSIP levels: callSlot=${callAud.portId} remoteVoiceGain=${lv?.txLevelAdj} outgoingVoiceGain=${lv?.rxLevelAdj} speaker=$currentSpeaker",
+            )
             mediaConnected = true
             return true
         }
@@ -2406,15 +2414,20 @@ internal class PjsipAccountSession(
         }
 
         private fun applyVolumeLevels(callAud: AudioMedia, capDev: AudioMedia?) {
-            // Keep TX (mic -> remote) strictly at unity 1.0f: outgoing voice already has clean
-            // hardware AGC volume, and boosting TX clips AMR PCM or amplifies speakerphone echo.
+            // pjsua2 AudioMedia method names are crossed relative to the C API:
+            //   adjustRxLevel() -> pjsua_conf_adjust_tx_level()  = bridge -> port
+            //   adjustTxLevel() -> pjsua_conf_adjust_rx_level()  = port -> bridge
+            // For a call port: bridge -> port is our voice sent to the remote, and
+            // port -> bridge is the remote caller's voice we hear. Earlier code boosted
+            // adjustRxLevel() only, which made our outgoing voice loud and left incoming quiet.
+            // Keep the microphone port at unity; boost both call directions to the same level.
             runCatching { capDev?.adjustRxLevel(1.0f) }
             runCatching { capDev?.adjustTxLevel(1.0f) }
-            runCatching { callAud.adjustTxLevel(1.0f) }
-            // Boost remote caller's voice (callAud -> conference bridge -> our speaker/earpiece),
-            // matching RusTone's pjsua_conf_adjust_rx_level(slot, speaker) slot in calls.rs:463.
-            val rxGain = if (currentSpeaker) PjsipRuntime.RX_GAIN_SPEAKER else PjsipRuntime.RX_GAIN_EARPIECE
-            runCatching { callAud.adjustRxLevel(rxGain) }
+            val voiceGain = if (currentSpeaker) PjsipRuntime.VOICE_GAIN_SPEAKER else PjsipRuntime.VOICE_GAIN_EARPIECE
+            // Remote voice: call port -> bridge -> speaker/earpiece (like RusTone calls.rs:463).
+            runCatching { callAud.adjustTxLevel(voiceGain) }
+            // Outgoing voice: bridge -> call port -> remote.
+            runCatching { callAud.adjustRxLevel(voiceGain) }
         }
 
         @Synchronized

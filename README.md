@@ -49,7 +49,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.12-release.apk`](releases/JioCall-v1.12-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.13-release.apk`](releases/JioCall-v1.13-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -99,6 +99,11 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.13
+- **Equal Two-Way Call Volume (Audio Gain Direction Fix)**: The pjsua2 wrapper swaps the level method names, so the earlier `callAud.adjustRxLevel(rxGain)` boost actually raised our outgoing voice and left the remote caller's voice at unity. [`PjsipBackend`](app/src/main/java/com/pp/jiocall/sip/PjsipBackend.kt) now boosts both directions on the call conference port with the same level (`1.5x` earpiece/headset, `1.8x` speaker): remote voice with `adjustTxLevel()` (`pjsua_conf_adjust_rx_level`) and outgoing voice with `adjustRxLevel()`. `connectMedia()` also keeps the playback port at unity via `adjustRxLevel(1.0f)`.
+- **Kotlin Fallback Playback Gain**: Raised remote-voice playback in [`AudioGain`](app/src/main/java/com/pp/jiocall/sip/AudioGain.kt) to `1.5x` earpiece and `1.8x` speaker to match the native PJSIP path (used by video/fallback calls).
+- **Verification**: 167 unit tests pass; live `199` call on `emulator-5554` logged `remoteVoiceGain=1.5 outgoingVoiceGain=1.5` and ended cleanly.
 
 ### What's New in v1.12
 - **Louder Remote Voice (RX) Audio**: Boosted incoming remote-caller audio on PJSIP's conference bridge (`callAud.adjustRxLevel`: `1.5f` earpiece/headset, `1.8f` speaker) while keeping outgoing microphone (TX) strictly at `1.0f`; fixed `playDev.adjustTxLevel(1.0f)` in `connectMedia()` and ensured `applyMuteAndSpeaker()` updates RX gain even when muted or in speaker-only mode.
