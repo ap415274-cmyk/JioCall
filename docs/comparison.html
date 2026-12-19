@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JioCall vs JioJoin vs Generic SIP Apps — Feature Comparison (Android)</title>
+  <meta name="description" content="Compare JioCall (open-source PJSIP 2.17 JioFiber &amp; JioAirFiber dialer) against JioJoin and generic Android SIP clients across auto-provisioning, video calling, call recording, ads, and privacy." />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://ap415274-cmyk.github.io/JioCall/comparison.html" />
+  <link rel="icon" type="image/png" href="logo.png" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="JioCall vs JioJoin vs Generic SIP Apps" />
+  <meta property="og:description" content="Side-by-side comparison of open-source JioCall, JioJoin, and generic SIP dialers for JioFiber and JioAirFiber landline calling on Android." />
+  <meta property="og:url" content="https://ap415274-cmyk.github.io/JioCall/comparison.html" />
+  <meta property="og:image" content="https://ap415274-cmyk.github.io/JioCall/screenshots/active-call.png" />
+
+  <style>
+    :root { color-scheme: dark; --bg: #0b0e14; --card: #121722; --border: #232c3d; --text: #e8edf5; --muted: #9aa7bd; --blue: #58a6ff; --green: #3fb950; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; background: radial-gradient(circle at top, #152238 0%, var(--bg) 48%); color: var(--text); line-height: 1.6; }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 920px; margin: 0 auto; padding: 28px 20px 64px; }
+    nav { font-size: 0.92rem; margin-bottom: 24px; display: flex; gap: 16px; flex-wrap: wrap; }
+    h1 { font-size: clamp(1.7rem, 3.5vw, 2.3rem); margin: 0 0 12px; }
+    .muted { color: var(--muted); }
+    .table-wrap { overflow-x: auto; background: var(--card); border: 1px solid var(--border); border-radius: 16px; margin-top: 20px; }
+    table { width: 100%; border-collapse: collapse; min-width: 580px; }
+    th, td { padding: 14px 16px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.95rem; }
+    th { background: #171e2c; font-weight: 700; }
+    tr:last-child td { border-bottom: none; }
+    .yes { color: var(--green); font-weight: 600; }
+    .cta { margin-top: 28px; display: flex; gap: 12px; flex-wrap: wrap; }
+    .btn { display: inline-block; padding: 11px 20px; border-radius: 999px; font-weight: 600; border: 1px solid var(--border); background: var(--card); color: var(--text); }
+    .btn-primary { background: #2ea043; border-color: #2ea043; color: #fff; }
+    .btn:hover { text-decoration: none; }
+    footer { margin-top: 48px; padding-top: 18px; border-top: 1px solid var(--border); font-size: 0.88rem; color: var(--muted); text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <nav>
+      <a href="./">← JioCall Home</a>
+      <a href="setup-guide.html">Setup Guide</a>
+      <a href="https://github.com/ap415274-cmyk/JioCall/releases/latest">Download v1.11 APK</a>
+      <a href="https://github.com/ap415274-cmyk/JioCall">GitHub Source</a>
+    </nav>
+
+    <main>
+      <h1>JioCall vs JioJoin vs Generic SIP Clients</h1>
+      <p class="muted">Why Android users switch to JioCall for JioFiber and JioAirFiber landline calling over Wi-Fi.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Feature</th>
+              <th>JioCall (Open-Source)</th>
+              <th>JioJoin (Official)</th>
+              <th>Generic SIP Dialers</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Open-source &amp; auditable code</td>
+              <td class="yes">Yes (Apache-2.0)</td>
+              <td>No (closed-source)</td>
+              <td>Varies</td>
+            </tr>
+            <tr>
+              <td>Auto JioFiber / JioAirFiber ONT setup</td>
+              <td class="yes">Yes (Temp no-OTP &amp; OTP)</td>
+              <td>Yes</td>
+              <td>No (manual credentials)</td>
+            </tr>
+            <tr>
+              <td>Numeric gateway fallback (Private DNS 502 fix)</td>
+              <td class="yes">Yes</td>
+              <td>Limited</td>
+              <td>Manual</td>
+            </tr>
+            <tr>
+              <td>Native PJSIP 2.17 engine (<code>AMR-WB</code> / <code>AMR</code>)</td>
+              <td class="yes">Yes</td>
+              <td>Proprietary</td>
+              <td>Usually G.711/Opus only</td>
+            </tr>
+            <tr>
+              <td>Native H.264 video + camera-off slate</td>
+              <td class="yes">Yes</td>
+              <td>Yes</td>
+              <td>Rare on Jio ONTs</td>
+            </tr>
+            <tr>
+              <td>Silent local WAV call recording (<code>Music/JioCall</code>)</td>
+              <td class="yes">Yes + segment merging</td>
+              <td>No</td>
+              <td>Paid / limited</td>
+            </tr>
+            <tr>
+              <td>Built-in live SIP packet inspector</td>
+              <td class="yes">Yes</td>
+              <td>No</td>
+              <td>Rare</td>
+            </tr>
+            <tr>
+              <td>Standard SIP / PBX account support</td>
+              <td class="yes">Yes (UDP / TCP / TLS)</td>
+              <td>No</td>
+              <td>Yes</td>
+            </tr>
+            <tr>
+              <td>Ads &amp; tracking</td>
+              <td class="yes">None</td>
+              <td>Closed-source</td>
+              <td>Often ad-supported</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="cta">
+        <a class="btn btn-primary" href="https://github.com/ap415274-cmyk/JioCall/releases/latest">Download JioCall v1.11 APK</a>
+        <a class="btn" href="setup-guide.html">Read Setup Guide</a>
+      </div>
+    </main>
+
+    <footer>
+      Independent open-source project (Apache-2.0), not affiliated with Reliance Jio Infocomm Ltd. •
+      <a href="./">Home</a> • <a href="setup-guide.html">Setup Guide</a> • <a href="https://github.com/ap415274-cmyk/JioCall">GitHub</a>
+    </footer>
+  </div>
+</body>
+</html>

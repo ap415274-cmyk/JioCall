@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JioFiber &amp; JioAirFiber Landline Setup Guide for Android (No JioJoin) — JioCall</title>
+  <meta name="description" content="Step-by-step guide to set up JioFiber and JioAirFiber landline calling on Android using JioCall (open-source JioJoin / Jio4GVoice alternative). Covers Temporary no-OTP, Permanent OTP, 192.168.29.1 discovery, Private DNS 502 fixes, video calling, and call recording." />
+  <meta name="robots" content="index, follow" />
+  <link rel="canonical" href="https://ap415274-cmyk.github.io/JioCall/setup-guide.html" />
+  <link rel="icon" type="image/png" href="logo.png" />
+
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="JioFiber &amp; JioAirFiber Landline Setup Guide for Android — JioCall" />
+  <meta property="og:description" content="Complete setup and troubleshooting guide for making JioFiber/AirFiber landline, video, and recorded calls on Android over Wi-Fi." />
+  <meta property="og:url" content="https://ap415274-cmyk.github.io/JioCall/setup-guide.html" />
+  <meta property="og:image" content="https://ap415274-cmyk.github.io/JioCall/screenshots/dialer.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "HowTo",
+    "name": "How to Set Up JioFiber or JioAirFiber Landline Calling on Android Without JioJoin",
+    "description": "Use your JioFiber or JioAirFiber voice line on any Android 9.0+ phone over Wi-Fi with the open-source JioCall SIP dialer.",
+    "step": [
+      { "@type": "HowToStep", "name": "Install JioCall APK", "text": "Download the latest signed JioCall release APK from GitHub Releases and install it on Android 9.0 or newer." },
+      { "@type": "HowToStep", "name": "Connect to Jio Wi-Fi", "text": "Connect your Android phone directly to your JioFiber or JioAirFiber Wi-Fi router (not cellular data or an isolated guest network)." },
+      { "@type": "HowToStep", "name": "Discover the Jio ONT Router", "text": "Open the JioCall menu, tap Connect JioFiber/AirFiber, and let it probe your gateway IP (commonly 192.168.29.1 or 192.168.31.1)." },
+      { "@type": "HowToStep", "name": "Choose Provisioning Mode", "text": "Pick Temporary (eth) for instant setup with no OTP, or Permanent (wifi) for one-time OTP verification sent to your registered mobile number." },
+      { "@type": "HowToStep", "name": "Start Calling", "text": "Once the status pill turns green, make voice or video calls (long-press Call for video) and optionally enable WAV call recording saved to Music/JioCall." }
+    ]
+  }
+  </script>
+
+  <style>
+    :root { color-scheme: dark; --bg: #0b0e14; --card: #121722; --border: #232c3d; --text: #e8edf5; --muted: #9aa7bd; --blue: #58a6ff; --green: #3fb950; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; background: radial-gradient(circle at top, #152238 0%, var(--bg) 48%); color: var(--text); line-height: 1.65; }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 860px; margin: 0 auto; padding: 28px 20px 64px; }
+    nav { font-size: 0.92rem; margin-bottom: 24px; display: flex; gap: 16px; flex-wrap: wrap; }
+    h1 { font-size: clamp(1.7rem, 3.5vw, 2.3rem); line-height: 1.25; margin: 0 0 12px; }
+    h2 { font-size: 1.35rem; margin: 32px 0 12px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; margin: 16px 0; }
+    code { background: #1c2433; padding: 2px 6px; border-radius: 6px; font-size: 0.92em; }
+    li { margin-bottom: 8px; }
+    .muted { color: var(--muted); }
+    footer { margin-top: 48px; padding-top: 18px; border-top: 1px solid var(--border); font-size: 0.88rem; color: var(--muted); text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <nav>
+      <a href="./">← JioCall Home</a>
+      <a href="comparison.html">JioCall vs JioJoin</a>
+      <a href="https://github.com/ap415274-cmyk/JioCall/releases/latest">Download v1.11 APK</a>
+      <a href="https://github.com/ap415274-cmyk/JioCall">GitHub Source</a>
+    </nav>
+
+    <main>
+      <h1>JioFiber &amp; JioAirFiber Landline Setup Guide for Android</h1>
+      <p class="muted">How to use your JioFixedVoice landline number on any Android 9.0+ phone over Wi-Fi without the official JioJoin / Jio4GVoice app.</p>
+
+      <section class="card">
+        <h2>Step-by-Step Setup (Under 2 Minutes)</h2>
+        <ol>
+          <li><strong>Download &amp; install JioCall</strong> from <a href="https://github.com/ap415274-cmyk/JioCall/releases/latest">GitHub Releases</a> (Android 9.0+, supports <code>arm64-v8a</code>, <code>armeabi-v7a</code>, and <code>x86</code>).</li>
+          <li><strong>Connect to your JioFiber / JioAirFiber Wi-Fi</strong> directly (not mobile data or an isolated guest SSID).</li>
+          <li>Open the menu (<code>⋮</code>) → <strong>Connect JioFiber/AirFiber</strong>. JioCall auto-discovers your ONT router using your active IPv4 gateway, <code>192.168.29.1</code>, <code>192.168.31.1</code>, or <code>jiofiber.local.html</code>.</li>
+          <li>Choose a provisioning mode:
+            <ul>
+              <li><strong>Temporary (<code>eth</code>)</strong>: Instant setup with no OTP required. Credentials auto-renew automatically in the background.</li>
+              <li><strong>Permanent (<code>wifi</code>)</strong>: One-time OTP verification sent to your registered Jio mobile number.</li>
+            </ul>
+          </li>
+          <li>Wait for the top pill to show green (<strong>JioFiber</strong> / registered over TLS port <code>5068</code>). You can now place voice calls, <strong>long-press Call for H.264 video calls</strong>, and record calls locally to <code>Music/JioCall</code>.</li>
+        </ol>
+      </section>
+
+      <h2>Troubleshooting Common Issues</h2>
+      <div class="card">
+        <h3>1. HTTP 502 / Registration Failed with Private DNS Enabled</h3>
+        <p>The hostname <code>jiofiber.local.html</code> only resolves through your Jio router's local DNS. If Android Private DNS (AdGuard, NextDNS, Cloudflare) or a custom DNS is enabled, hostname lookup fails. JioCall solves this by probing your <strong>numeric gateway IP first</strong> (e.g., <code>192.168.29.1</code>) and storing the numeric IP for SIP and credential renewals.</p>
+      </div>
+      <div class="card">
+        <h3>2. Router Not Discovered Automatically</h3>
+        <p>Confirm your phone is on the same LAN subnet as your Jio ONT router (disable VPN while provisioning). You can also enter the router gateway IP manually (usually <code>192.168.29.1</code> or <code>192.168.31.1</code>).</p>
+      </div>
+      <div class="card">
+        <h3>3. HTTP 403 Device Not Whitelisted</h3>
+        <p>Jio ONTs validate the device's deterministic <code>+sip.instance</code> UUID header alongside provisioned credentials. Re-run <strong>Connect JioFiber/AirFiber</strong> from the app menu to refresh your registration.</p>
+      </div>
+      <div class="card">
+        <h3>4. Enabling Call Recording in <code>Music/JioCall</code></h3>
+        <p>Open <strong>Settings → Call Recording</strong> and optionally grant All files access so standard 16-bit PCM WAV recordings save directly into <code>Music/JioCall</code> with contact/number, direction, date, and time filenames. Pause/resume merges segments automatically into a single file.</p>
+      </div>
+      <div class="card">
+        <h3>5. Using JioCall with a Custom SIP Server or PBX</h3>
+        <p>Open <strong>Accounts → Add</strong> to enter any standard SIP provider over <code>UDP</code>, <code>TCP</code>, or <code>TLS</code>. Public TLS hosts verify certificates against the Android system CA store (refreshed every 7 days).</p>
+      </div>
+    </main>
+
+    <footer>
+      Independent open-source project (Apache-2.0), not affiliated with Reliance Jio Infocomm Ltd. •
+      <a href="./">Home</a> • <a href="comparison.html">Comparison</a> • <a href="https://github.com/ap415274-cmyk/JioCall">GitHub</a>
+    </footer>
+  </div>
+</body>
+</html>

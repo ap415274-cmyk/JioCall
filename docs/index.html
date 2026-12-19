@@ -245,6 +245,8 @@
       </p>
       <div class="cta-row">
         <a class="btn btn-primary" href="https://github.com/ap415274-cmyk/JioCall/releases/latest">Download v1.11 APK Free</a>
+        <a class="btn btn-secondary" href="setup-guide.html">Setup Guide</a>
+        <a class="btn btn-secondary" href="comparison.html">JioCall vs JioJoin</a>
         <a class="btn btn-secondary" href="https://github.com/ap415274-cmyk/JioCall">Star on GitHub</a>
       </div>
       <p class="badges">Android 9.0+ (API 28) • Kotlin &amp; Jetpack Compose • Apache-2.0 Open-Source • Zero Ads &amp; Zero Tracking</p>
@@ -318,6 +320,14 @@
           <p>Yes. JioCall supports native H.264 video calling (long-press Call for video) and silent local WAV call recording stored in <code>Music/JioCall</code>.</p>
         </details>
         <details>
+          <summary>Can I use JioCall as a Jio4GVoice / JioFixedVoice replacement?</summary>
+          <p>Yes. JioCall replaces JioJoin / Jio4GVoice for making and receiving JioFixedVoice landline calls over your JioFiber or JioAirFiber Wi-Fi network on Android 9.0+.</p>
+        </details>
+        <details>
+          <summary>Does JioCall work with Android Private DNS enabled (192.168.29.1 / 502 error fix)?</summary>
+          <p>Yes. Unlike apps that rely only on <code>jiofiber.local.html</code>, JioCall discovers and saves your router's numeric gateway IP (such as <code>192.168.29.1</code> or <code>192.168.31.1</code>) first, preventing 502 errors when Private DNS or custom DNS is turned on. See the <a href="setup-guide.html">Setup &amp; Troubleshooting Guide</a>.</p>
+        </details>
+        <details>
           <summary>Can I use JioCall with another SIP server or PBX?</summary>
           <p>Yes. Open <strong>Accounts</strong> to configure any standard SIP provider over UDP, TCP, or TLS with certificate verification against the Android CA store for public hosts.</p>
         </details>
@@ -327,6 +337,8 @@
     <footer>
       <p>
         Independent open-source project, not affiliated with Reliance Jio Infocomm Ltd. •
+        <a href="setup-guide.html">Setup Guide</a> •
+        <a href="comparison.html">JioCall vs JioJoin</a> •
         <a href="https://github.com/ap415274-cmyk/JioCall">GitHub</a> •
         <a href="https://github.com/ap415274-cmyk/JioCall/releases">Releases</a> •
         <a href="https://github.com/ap415274-cmyk/JioCall/blob/main/LICENSE">Apache-2.0 License</a>
