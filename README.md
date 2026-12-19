@@ -35,6 +35,18 @@
 
 ---
 
+## Why Switch from JioJoin to JioCall?
+
+If you're tired of bloated apps, dropped landline calls, missing recordings, or clunky SIP setup on JioFiber / JioAirFiber — **JioCall** is built to be the cleanest, most capable open-source replacement on Android:
+
+- **Instant setup**: Auto-discovers your Jio ONT router (no-OTP **Temporary** mode or OTP-verified **Permanent** mode).
+- **Native C/C++ PJSIP 2.17**: Real `libpjsua2.so` signaling & adaptive jitter buffering — built for rock-solid audio and mid-call stability.
+- **Native H.264 video calling**: Direct video calls, peer upgrade handling, and camera-off slate streaming so calls don't drop.
+- **Silent local call recording**: Saved directly to `Music/JioCall` with date/time filenames, seamless segment merging, inline scrubber playback, and sharing.
+- **Zero ads, zero tracking, 100% open-source** (Apache-2.0).
+
+---
+
 ## Download & Install
 
 1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.11-release.apk`](releases/JioCall-v1.11-release.apk)).
