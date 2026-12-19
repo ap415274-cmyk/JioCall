@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JioCall — Open-Source JioJoin Alternative &amp; JioFiber/AirFiber SIP Dialer for Android</title>
+  <meta name="description" content="Download JioCall, an open-source Android SIP/VoIP dialer and JioJoin alternative powered by native PJSIP 2.17. Auto-provision JioFiber and JioAirFiber landline calls over Wi-Fi with HD Voice (AMR-WB), video calling, and call recording." />
+  <meta name="keywords" content="JioCall, JioJoin alternative, JioFiber landline Android app, JioAirFiber SIP dialer, PJSIP Android, PJSUA2, VoIP dialer APK, AMR-WB, Jio ONT provisioning, open-source SIP client" />
+  <meta name="author" content="ap415274-cmyk" />
+  <meta name="robots" content="index, follow, max-image-preview:large" />
+  <link rel="canonical" href="https://ap415274-cmyk.github.io/JioCall/" />
+  <link rel="icon" type="image/png" href="logo.png" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="JioCall — Open-Source JioJoin Alternative for Android" />
+  <meta property="og:description" content="Make and receive JioFiber &amp; JioAirFiber landline VoIP and video calls on Android with native PJSIP 2.17, automatic router provisioning, HD Voice (AMR-WB), and call recording." />
+  <meta property="og:url" content="https://ap415274-cmyk.github.io/JioCall/" />
+  <meta property="og:site_name" content="JioCall" />
+  <meta property="og:image" content="https://ap415274-cmyk.github.io/JioCall/screenshots/active-call.png" />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="JioCall — JioFiber &amp; JioAirFiber Android SIP Dialer" />
+  <meta name="twitter:description" content="Open-source JioJoin alternative with native PJSIP 2.17, auto-provisioning, video calling, and local call recording." />
+  <meta name="twitter:image" content="https://ap415274-cmyk.github.io/JioCall/screenshots/active-call.png" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "JioCall",
+    "alternateName": ["JioCall Android", "JioJoin Open-Source Alternative"],
+    "description": "Open-source Android SIP/VoIP dialer and JioJoin alternative with native PJSIP 2.17, automatic JioFiber and JioAirFiber ONT provisioning, HD Voice (AMR-WB), native video calling, and local WAV call recording.",
+    "url": "https://ap415274-cmyk.github.io/JioCall/",
+    "codeRepository": "https://github.com/ap415274-cmyk/JioCall",
+    "downloadUrl": "https://github.com/ap415274-cmyk/JioCall/releases/latest",
+    "softwareVersion": "1.11",
+    "operatingSystem": "Android 9.0+",
+    "applicationCategory": "CommunicationApplication",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "image": "https://ap415274-cmyk.github.io/JioCall/logo.png",
+    "screenshot": [
+      "https://ap415274-cmyk.github.io/JioCall/screenshots/dialer.png",
+      "https://ap415274-cmyk.github.io/JioCall/screenshots/recents.png",
+      "https://ap415274-cmyk.github.io/JioCall/screenshots/active-call.png",
+      "https://ap415274-cmyk.github.io/JioCall/screenshots/incoming-call.png"
+    ],
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "How do I use my JioFiber or JioAirFiber landline on an Android phone?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Connect your Android phone to your JioFiber or JioAirFiber Wi-Fi network, open JioCall, go to Connect JioFiber/AirFiber, and choose Temporary (no OTP) or Permanent (one-time OTP) provisioning. JioCall discovers the router automatically and registers over TLS using native PJSIP 2.17."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Is JioCall free and open-source?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. JioCall is licensed under Apache-2.0 with full source code and signed release APKs published on GitHub Releases."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does JioCall support video calling and call recording?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. JioCall supports native H.264 video calling via PJSIP and Camera2, as well as silent local WAV call recording saved to Music/JioCall with inline playback and segment merging."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "What Android versions are supported?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "JioCall runs on Android 9.0 (API 28) and newer with prebuilt native libraries for arm64-v8a, armeabi-v7a, and x86."
+        }
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --card: #121722;
+      --border: #232c3d;
+      --text: #e8edf5;
+      --muted: #9aa7bd;
+      --accent: #2ea043;
+      --accent-hover: #3fb950;
+      --blue: #58a6ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      background: radial-gradient(circle at top, #152238 0%, var(--bg) 48%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 24px 20px 64px; }
+    header {
+      text-align: center;
+      padding: 44px 12px 28px;
+    }
+    header img {
+      width: 88px;
+      height: 88px;
+      border-radius: 22px;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    }
+    h1 {
+      font-size: clamp(2rem, 4vw, 3rem);
+      margin: 16px 0 10px;
+      letter-spacing: -0.02em;
+    }
+    .tagline {
+      max-width: 720px;
+      margin: 0 auto 24px;
+      color: var(--muted);
+      font-size: 1.1rem;
+    }
+    .cta-row {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-block;
+      padding: 12px 22px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 0.98rem;
+      border: 1px solid var(--border);
+      transition: background 0.15s ease, transform 0.15s ease;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary {
+      background: var(--card);
+      color: var(--text);
+    }
+    .badges {
+      margin-top: 16px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    section { margin-top: 48px; }
+    h2 {
+      font-size: 1.55rem;
+      margin-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+    }
+    .shots {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 18px;
+    }
+    figure {
+      margin: 0;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 12px;
+      text-align: center;
+    }
+    figure img {
+      width: 100%;
+      max-width: 240px;
+      border-radius: 12px;
+      display: block;
+      margin: 0 auto 10px;
+    }
+    figcaption {
+      font-weight: 600;
+      font-size: 0.92rem;
+      color: var(--text);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.08rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+    details {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 18px;
+      margin-bottom: 10px;
+    }
+    summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 10px 0 0; color: var(--muted); }
+    footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.88rem;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <img src="logo.png" alt="JioCall Android app icon" />
+      <h1>JioCall</h1>
+      <p class="tagline">
+        Open-source <strong>JioJoin alternative</strong> and native <strong>Android SIP / VoIP dialer</strong> powered by
+        <strong>PJSIP 2.17 (PJSUA2)</strong>. Automatically provision your <strong>JioFiber</strong> or
+        <strong>JioAirFiber</strong> landline over Wi-Fi with HD Voice (AMR-WB), native video calling, and local call recording.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/ap415274-cmyk/JioCall/releases/latest">Download Latest APK (v1.11)</a>
+        <a class="btn btn-secondary" href="https://github.com/ap415274-cmyk/JioCall">View Source on GitHub</a>
+      </div>
+      <p class="badges">Android 9.0+ (API 28) • Kotlin &amp; Jetpack Compose • Apache-2.0 License • Free &amp; Open-Source</p>
+    </header>
+
+    <main>
+      <section aria-labelledby="screenshots">
+        <h2 id="screenshots">Screenshots</h2>
+        <div class="shots">
+          <figure>
+            <img src="screenshots/dialer.png" alt="JioCall T9 Dialer screen with quick contacts and JioFiber registration badge" loading="lazy" />
+            <figcaption>T9 Dialer &amp; Status</figcaption>
+          </figure>
+          <figure>
+            <img src="screenshots/recents.png" alt="JioCall Recents screen with All, Missed, and Recorded call filters" loading="lazy" />
+            <figcaption>Recents &amp; Recordings</figcaption>
+          </figure>
+          <figure>
+            <img src="screenshots/active-call.png" alt="JioCall active AMR VoIP call screen with adaptive dark aurora UI" loading="lazy" />
+            <figcaption>Active AMR / VoIP Call</figcaption>
+          </figure>
+          <figure>
+            <img src="screenshots/incoming-call.png" alt="JioCall incoming call screen with CallStyle notification and slide controls" loading="lazy" />
+            <figcaption>Incoming Call Controls</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section aria-labelledby="features">
+        <h2 id="features">Key Features</h2>
+        <div class="grid">
+          <article class="card">
+            <h3>Automatic JioFiber &amp; JioAirFiber Setup</h3>
+            <p>Discovers your Jio ONT router automatically and supports both Temporary (no OTP) and Permanent (OTP-verified) provisioning over local HTTPS.</p>
+          </article>
+          <article class="card">
+            <h3>Native PJSIP 2.17 Engine</h3>
+            <p>Prebuilt <code>libpjsua2.so</code> for <code>arm64-v8a</code>, <code>armeabi-v7a</code>, and <code>x86</code> with TLS/TCP/UDP SIP, PRACK, Hold, Call Waiting, Call Forwarding (302), and DND.</p>
+          </article>
+          <article class="card">
+            <h3>HD Voice &amp; Adaptive Jitter Buffer</h3>
+            <p>Prioritizes AMR-WB, AMR, PCMA, and PCMU with adaptive jitter buffering, clean speaker/earpiece routing, and automatic mic recovery after SIM calls.</p>
+          </article>
+          <article class="card">
+            <h3>Native Video Calling</h3>
+            <p>H.264 video calling with Camera2 rotation handling, camera-off slate streaming, peer upgrade prompts, and early-UPDATE recovery.</p>
+          </article>
+          <article class="card">
+            <h3>Silent Local Call Recording</h3>
+            <p>Records calls to <code>Music/JioCall</code> as standard WAV files with chronological naming, seamless resumed-segment merging, inline playback, and sharing.</p>
+          </article>
+          <article class="card">
+            <h3>Modern Jetpack Compose UI</h3>
+            <p>Material 3 light &amp; dark themes, collapsible SmartDial pad with clipboard paste, CallStyle notifications, and a built-in live SIP packet inspector.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="faq">
+        <h2 id="faq">Frequently Asked Questions</h2>
+        <details open>
+          <summary>How do I use my JioFiber or JioAirFiber landline on an Android phone?</summary>
+          <p>Connect your phone to your JioFiber or JioAirFiber Wi-Fi network, install JioCall, open the menu → <strong>Connect JioFiber/AirFiber</strong>, and pick Temporary (instant, no OTP) or Permanent (one-time OTP) provisioning.</p>
+        </details>
+        <details>
+          <summary>Is JioCall free and open-source?</summary>
+          <p>Yes. JioCall is licensed under Apache-2.0 with full source code and signed release APKs available on <a href="https://github.com/ap415274-cmyk/JioCall/releases">GitHub Releases</a>.</p>
+        </details>
+        <details>
+          <summary>Does JioCall support video calling and call recording?</summary>
+          <p>Yes. JioCall supports native H.264 video calling (long-press Call for video) and silent local WAV call recording stored in <code>Music/JioCall</code>.</p>
+        </details>
+        <details>
+          <summary>Can I use JioCall with another SIP server or PBX?</summary>
+          <p>Yes. Open <strong>Accounts</strong> to configure any standard SIP provider over UDP, TCP, or TLS with certificate verification against the Android CA store for public hosts.</p>
+        </details>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Independent open-source project, not affiliated with Reliance Jio Infocomm Ltd. •
+        <a href="https://github.com/ap415274-cmyk/JioCall">GitHub</a> •
+        <a href="https://github.com/ap415274-cmyk/JioCall/releases">Releases</a> •
+        <a href="https://github.com/ap415274-cmyk/JioCall/blob/main/LICENSE">Apache-2.0 License</a>
+      </p>
+    </footer>
+  </div>
+</body>
+</html>
