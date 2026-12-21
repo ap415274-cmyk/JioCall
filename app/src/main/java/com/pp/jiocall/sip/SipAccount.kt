@@ -247,6 +247,11 @@ class SipAccount(
     @Volatile
     private var returnToNativeAfterVideo = false
 
+    /** REGISTER expiry used for this account: Jio accounts always ask for 300 s,
+     *  like RusTone, even when an older saved account still says 3600. */
+    private fun registerRefreshSeconds(): Int =
+        account.registerRefresh.coerceIn(60, if (account.isJio()) 300 else 3_600)
+
     private fun newNativeSession(startNow: Boolean = false): PjsipAccountSession? {
         if (!nativeEngineAvailable) return null
         val session = PjsipAccountSession(
@@ -355,7 +360,7 @@ class SipAccount(
                 .onFailure { dropConnection(it.message ?: "Cannot reach $host", connection) }
                 .onSuccess {
                     if (transport === connection) {
-                        sendRegister(account.registerRefresh.coerceIn(60, 3_600))
+                        sendRegister(registerRefreshSeconds())
                         armRegisterWatchdog()
                     } else {
                         connection.close()
@@ -423,7 +428,7 @@ class SipAccount(
             }
             needsRegistrar && isRegistrationStale(marginMs = 180_000L) -> {
                 scope.launch {
-                    if (sendRegister(account.registerRefresh.coerceIn(60, 3_600))) {
+                    if (sendRegister(registerRefreshSeconds())) {
                         armRegisterWatchdog(timeoutMs = 12_000L)
                     } else {
                         dropConnection("Transport unavailable", connection)
@@ -435,7 +440,7 @@ class SipAccount(
                 scope.launch {
                     connection.keepAlive()
                     if (needsRegistrar) {
-                        if (sendRegister(account.registerRefresh.coerceIn(60, 3_600))) {
+                        if (sendRegister(registerRefreshSeconds())) {
                             armRegisterWatchdog(timeoutMs = 10_000L)
                         } else {
                             dropConnection("Transport unavailable", connection)
@@ -608,7 +613,7 @@ class SipAccount(
         regChallengeIsProxy = false
         regNonceCount = 0
         if (account.server.trim().isEmpty()) return true
-        return if (sendRegister(account.registerRefresh.coerceIn(60, 3_600))) {
+        return if (sendRegister(registerRefreshSeconds())) {
             armRegisterWatchdog(timeoutMs = 15_000L)
             true
         } else {
@@ -1476,7 +1481,7 @@ class SipAccount(
                 regChallenge = challenge
                 regChallengeIsProxy = message.statusCode == 407
                 regNonceCount = 0
-                if (!sendRegister(account.registerRefresh.coerceIn(60, 3_600))) {
+                if (!sendRegister(registerRefreshSeconds())) {
                     awaitingRegisterReply = false
                     return
                 }
@@ -1500,7 +1505,7 @@ class SipAccount(
                 val rawExpires = message.header("Expires")?.toIntOrNull()
                     ?: contactExpires
                     ?: account.registerRefresh
-                grantedExpires = rawExpires.coerceIn(60, account.registerRefresh.coerceIn(60, 3_600))
+                grantedExpires = rawExpires.coerceIn(60, registerRefreshSeconds())
                 val via = message.header("Via")
                 val received = Regex("received=([0-9a-fA-F.:]+)", RegexOption.IGNORE_CASE).find(via.orEmpty())?.groupValues?.get(1)
                 if (!received.isNullOrEmpty()) {
@@ -1545,7 +1550,7 @@ class SipAccount(
         regJob = scope.launch {
             delay(seconds * 1_000L)
             if (!account.enabled || registration == RegState.DISABLED) return@launch
-            if (sendRegister(account.registerRefresh.coerceIn(60, 3_600))) {
+            if (sendRegister(registerRefreshSeconds())) {
                 armRegisterWatchdog(timeoutMs = 15_000L)
             } else {
                 dropConnection("Transport unavailable", transport)
@@ -1717,7 +1722,7 @@ class SipAccount(
             } else if (needsRegistrar && !connectInFlight &&
                 (registration != RegState.REGISTERED || isRegistrationStale(marginMs = 120_000L))
             ) {
-                if (sendRegister(account.registerRefresh.coerceIn(60, 3_600))) {
+                if (sendRegister(registerRefreshSeconds())) {
                     armRegisterWatchdog(timeoutMs = 10_000L)
                 } else {
                     start()

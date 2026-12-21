@@ -223,7 +223,7 @@ object JioRouter {
     /** A new, unsaved account with the router's credentials. */
     fun newAccount(router: String, mode: JioMode, credentials: Credentials, nowSeconds: Long = System.currentTimeMillis() / 1000): Account {
         val provisioned = applyCredentials(
-            account = Account(label = "JioFiber", registerRefresh = 3600, enabled = true),
+            account = Account(label = "JioFiber", registerRefresh = 300, enabled = true),
             credentials = credentials,
             router = router,
         )

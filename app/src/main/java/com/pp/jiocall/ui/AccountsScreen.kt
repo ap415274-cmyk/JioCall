@@ -184,10 +184,16 @@ fun AccountEditorScreen(
     var voicemail by rememberSaveable(original.id) { mutableStateOf(original.voicemailNumber) }
     var publicAddr by rememberSaveable(original.id) { mutableStateOf(original.publicAddr) }
     var hideCid by rememberSaveable(original.id) { mutableStateOf(original.hideCid) }
-    var registerRefresh by rememberSaveable(original.id) { mutableStateOf(original.registerRefresh.toString()) }
+    var registerRefresh by rememberSaveable(original.id) {
+        // Jio accounts register every 300 s. Older accounts were saved with 3600,
+        // which the registrar never grants anyway, so show the real default.
+        val shown = if (original.isJio() && original.registerRefresh > 300) 300 else original.registerRefresh
+        mutableStateOf(shown.toString())
+    }
     var keepAlive by rememberSaveable(original.id) { mutableStateOf(original.keepAlive.toString()) }
     var enabled by rememberSaveable(original.id) { mutableStateOf(original.enabled) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showHideCidDialog by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(
@@ -226,7 +232,8 @@ fun AccountEditorScreen(
         voicemailNumber = voicemail.trim(),
         publicAddr = publicAddr.trim(),
         hideCid = hideCid,
-        registerRefresh = registerRefresh.toIntOrNull()?.coerceIn(60, 3_600) ?: 300,
+        // Jio accounts are kept at 300 s; other manual accounts may use up to 3600.
+        registerRefresh = registerRefresh.toIntOrNull()?.coerceIn(60, if (original.isJio()) 300 else 3_600) ?: 300,
         keepAlive = keepAlive.toIntOrNull()?.coerceIn(0, 3_600) ?: 15,
         enabled = enabled,
     )
@@ -246,6 +253,31 @@ fun AccountEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showHideCidDialog) {
+        AlertDialog(
+            onDismissRequest = { showHideCidDialog = false },
+            title = { Text("Turn on anonymous caller ID?") },
+            text = {
+                Text(
+                    "Many calls may fail if the server does not support hiding the caller ID. " +
+                        "Jio does not fully support it, so most calls may show a 404 error " +
+                        "or may not connect while this is on.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        hideCid = true
+                        showHideCidDialog = false
+                    },
+                ) { Text("Turn on anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showHideCidDialog = false }) { Text("Cancel") }
             },
         )
     }
@@ -360,7 +392,18 @@ fun AccountEditorScreen(
                     Text("Hide caller ID", style = MaterialTheme.typography.bodyLarge)
                     Hint("Sends an anonymous From and Privacy: id")
                 }
-                Switch(checked = hideCid, onCheckedChange = { hideCid = it })
+                Switch(
+                    checked = hideCid,
+                    onCheckedChange = { want ->
+                        if (want) {
+                            // Turning it on needs a warning: many servers (Jio) do not
+                            // fully support it and calls may fail.
+                            showHideCidDialog = true
+                        } else {
+                            hideCid = false
+                        }
+                    },
+                )
             }
         }
 

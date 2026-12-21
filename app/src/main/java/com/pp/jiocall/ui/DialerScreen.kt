@@ -1123,12 +1123,27 @@ private fun GooglePillKey(
     val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val rippleColor = remember(isDark) { GooglePhoneColors.highlight(isDark).copy(alpha = 0.35f) }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val keyScale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow),
+        label = "keyScale",
+    )
+    val keyBg by animateColorAsState(
+        targetValue = if (pressed) GooglePhoneColors.keyPressedBg(isDark) else GooglePhoneColors.keyBg(isDark),
+        animationSpec = tween(110, easing = FastOutSlowInEasing),
+        label = "keyBg",
+    )
 
     Box(
         modifier = modifier
             .height(54.dp)
+            .graphicsLayer {
+                scaleX = keyScale
+                scaleY = keyScale
+            }
             .clip(RoundedCornerShape(27.dp))
-            .background(GooglePhoneColors.keyBg(isDark))
+            .background(keyBg)
             .border(1.dp, GooglePhoneColors.keyBorder(isDark), RoundedCornerShape(27.dp))
             .combinedClickable(
                 interactionSource = interactionSource,

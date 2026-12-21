@@ -794,9 +794,6 @@ internal class PjsipAccountSession(
             old.password != updated.password ||
             old.authId != updated.authId
 
-        // New credentials (even the same ones after a renewal) start a fresh
-        // failure cycle, so a later 401/403/407/502 can request a refresh again.
-        lastCredRefreshRequestAtMs = 0L
         if (hasLiveCall() && pjAccount != null) {
             if (endpointChanged || authChanged) {
                 pendingReconnectAfterCall = true
@@ -819,9 +816,14 @@ internal class PjsipAccountSession(
         val current = account
         if (!current.enabled || !current.isUsable()) return
         if (!allowOnActiveCall && hasLiveCall()) return
-        if (pjAccount == null || registrationState == RegState.FAILED || registrationState == RegState.UNREGISTERED) {
+        if (pjAccount == null || registrationState == RegState.UNREGISTERED) {
             start(forceRecreate = true)
         } else if (forceProbe) {
+            // On FAILED, pjsua keeps its own REGISTER retry schedule (first retry
+            // after 60 s, then every 5 min), the same as RusTone. Do not delete and
+            // recreate the account here, or the 60 s health loop sends a fresh
+            // REGISTER every minute to a router that is down. A successful router
+            // credential renewal or a manual reconnect still forces a new attempt.
             scope.launch { verifyLiveRegistration() }
         }
     }
@@ -1306,13 +1308,14 @@ internal class PjsipAccountSession(
                     val (sHost, sPort) = splitHostPort(serverRaw, cfgAccount.defaultPort())
                     val regHost = if (sPort != cfgAccount.defaultPort() && sPort > 0) "${formatHost(sHost)}:$sPort" else formatHost(sHost)
                     accCfg.regConfig.registrarUri = "sip:$regHost$trSuffix"
-                    accCfg.regConfig.timeoutSec = cfgAccount.registerRefresh.coerceIn(60, 3_600).toLong()
+                    // Jio accounts refresh every 300 s, like RusTone, even if a saved
+                    // account still says 3600.
+                    val refreshSec = cfgAccount.registerRefresh.coerceIn(60, 3_600)
+                        .let { if (isJioAccount(cfgAccount)) it.coerceAtMost(300) else it }
+                    accCfg.regConfig.timeoutSec = refreshSec.toLong()
                     accCfg.regConfig.registerOnAdd = true
-                    // Retry a failed REGISTER quickly (502 / stale router session)
-                    // instead of pjsua's default 5 minutes.
-                    accCfg.regConfig.retryIntervalSec = 15L
-                    accCfg.regConfig.firstRetryIntervalSec = 5L
-                    accCfg.regConfig.randomRetryIntervalSec = 3L
+                    // Keep pjsua's default retry intervals (same as RusTone) so a
+                    // failing router is not hit with a REGISTER every few seconds.
                     accCfg.regConfig.delayBeforeRefreshSec = 30L
                 } else {
                     accCfg.regConfig.registerOnAdd = false
@@ -1391,7 +1394,10 @@ internal class PjsipAccountSession(
                 accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_DISABLED
                 accCfg.mediaConfig.srtpSecureSignaling = 0
                 accCfg.mediaConfig.streamKaEnabled = false
-                accCfg.mediaConfig.lockCodecEnabled = true
+                // Like RusTone (pjsua default): do not send an UPDATE during early media to
+                // lock the codec. The Jio router leaves that UPDATE unanswered, and a cancel
+                // at ringing then comes while the UPDATE is still pending.
+                accCfg.mediaConfig.lockCodecEnabled = false
 
                 val wrapper = InnerAccount()
                 synchronized(lock) {
@@ -1456,10 +1462,7 @@ internal class PjsipAccountSession(
     private fun formatHost(host: String): String =
         if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
 
-    private fun isJioAccount(acct: Account): Boolean =
-        acct.provisioning != null ||
-            acct.domain.contains("jio", ignoreCase = true) ||
-            acct.server.contains("jio", ignoreCase = true)
+    private fun isJioAccount(acct: Account): Boolean = acct.isJio()
 
     private fun publishReg(state: RegState, reason: String?, code: Int) {
         registrationState = state
@@ -1477,7 +1480,8 @@ internal class PjsipAccountSession(
             return false
         }
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastCredRefreshRequestAtMs < 20_000L) return false
+        // At most one automatic renewal per 5 minutes; a successful REGISTER clears this.
+        if (nowMs - lastCredRefreshRequestAtMs < 300_000L) return false
         lastCredRefreshRequestAtMs = nowMs
         val forceRefresh = code == 401 || code == 403 || code == 407
         scope.launch {
@@ -1897,8 +1901,13 @@ internal class PjsipAccountSession(
                 pjsip_inv_state.PJSIP_INV_STATE_DISCONNECTED -> {
                     ToneGenerator.stopRingback()
                     sipCall.failureCode = code
+                    // A failed call only means bad credentials on 401/403/407. A 502/503/504
+                    // (for example a number this network cannot route) is not fixed by new
+                    // router credentials, and renewing them restarts the account and REGISTER.
+                    val authFailure = code == 401 || code == 403 || code == 407
                     val refreshTriggered = sipCall.outgoing &&
                         sipCall.startedAt == 0L &&
+                        authFailure &&
                         requestCredentialRefreshIfNeeded(code)
                     val endReason = if (code >= 400 && code != 487) {
                         val base = "Call failed ($code ${reason.ifEmpty { "Ended" }})"

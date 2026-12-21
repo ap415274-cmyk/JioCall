@@ -101,6 +101,13 @@ data class Account(
     val enabled: Boolean = true,
     val provisioning: Provisioning? = null,
 ) {
+    /** A JioFiber/AirFiber account: router-provisioned, or a manual Jio IMS account.
+     *  Jio accounts register every 300 s and follow the router's other limits. */
+    fun isJio(): Boolean =
+        provisioning != null ||
+            domain.contains("jio", ignoreCase = true) ||
+            server.contains("jio", ignoreCase = true)
+
     /** The account's own number: the username without `sip:` or `@host`. */
     fun number(): String {
         val user = stripSipScheme(username)

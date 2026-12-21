@@ -528,11 +528,13 @@ class App : Application() {
                 val lastSuccess = lastRenewSuccessAt[account.id] ?: 0L
                 if (now - lastSuccess < 15L) continue
 
+                // A router refusal (401/403) backs off 5 minutes even for forced renewals,
+                // so a rejected device cannot loop renewals at the router.
                 val refusedUntil = refused4xxUntil[account.id] ?: 0L
-                if (!force && now < refusedUntil) continue
+                if (now < refusedUntil) continue
 
                 val nextAllowed = cooldownUntil[account.id] ?: 0L
-                if (clearNetworkBackoff && (fromRegFailure || nextAllowed - now <= 20L)) {
+                if (clearNetworkBackoff && nextAllowed - now <= 20L) {
                     cooldownUntil.remove(account.id)
                 } else if (!force && now < nextAllowed) {
                     continue
@@ -581,7 +583,8 @@ class App : Application() {
         val completedAt = System.currentTimeMillis() / 1000
         lastRenewSuccessAt[account.id] = completedAt
         refused4xxUntil.remove(account.id)
-        cooldownUntil[account.id] = completedAt + 60L
+        // 5 minutes between automatic renewals, like a normal REGISTER retry.
+        cooldownUntil[account.id] = completedAt + 300L
         if (renewed.mode == JioMode.PERMANENT) {
             lastPermanentRenewAt[account.id] = completedAt
         } else {
