@@ -19,7 +19,6 @@ class SipKeepAliveTest {
         transport = Transport.TLS,
         host = "127.0.0.1",
         port = 5061,
-        trustAll = true,
         onMessage = onMessage,
         onClosed = {},
         debugLogging = false,

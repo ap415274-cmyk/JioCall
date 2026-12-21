@@ -72,6 +72,8 @@ fun SettingsScreen(
     var forwarding by rememberSaveable { mutableStateOf(settings.forwarding) }
     var forwardingNumber by rememberSaveable { mutableStateOf(settings.forwardingNumber) }
     var dialPlan by rememberSaveable { mutableStateOf(settings.customDialPlan) }
+    var stunServers by rememberSaveable { mutableStateOf(settings.stunServers) }
+    var userAgent by rememberSaveable { mutableStateOf(settings.userAgent) }
     var validationError by remember { mutableStateOf<String?>(null) }
 
     // Re-sync draft text fields only when their persisted settings values actually change
@@ -87,6 +89,12 @@ fun SettingsScreen(
     }
     LaunchedEffect(settings.customDialPlan) {
         dialPlan = settings.customDialPlan
+    }
+    LaunchedEffect(settings.stunServers) {
+        stunServers = settings.stunServers
+    }
+    LaunchedEffect(settings.userAgent) {
+        userAgent = settings.userAgent
     }
     LaunchedEffect(settings) {
         speakerphone = settings.speakerphone
@@ -135,6 +143,8 @@ fun SettingsScreen(
             forwarding = isForwarding && resolvedForwardingNumber.isNotBlank(),
             forwardingNumber = resolvedForwardingNumber,
             customDialPlan = if (commitDrafts) dialPlan else settings.customDialPlan,
+            stunServers = if (commitDrafts) stunServers.trim() else settings.stunServers,
+            userAgent = if (commitDrafts) userAgent.trim().ifEmpty { settings.userAgent } else settings.userAgent,
         )
     }
 
@@ -178,6 +188,28 @@ fun SettingsScreen(
                     onSave(buildSettings(playRingtone = it))
                 }
             }
+
+        SectionTitle("SIP Network")
+        Column(Modifier.padding(horizontal = 4.dp)) {
+            OutlinedTextField(
+                value = stunServers,
+                onValueChange = { stunServers = it },
+                label = { Text("STUN servers") },
+                placeholder = { Text("stun.l.google.com:19302") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Hint("Space-separated. Empty turns STUN off. Used by accounts with ICE on. Restart the app to apply.")
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = userAgent,
+                onValueChange = { userAgent = it },
+                label = { Text("User-Agent") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Hint("Sent in SIP requests. Restart the app to apply.")
+            Spacer(Modifier.height(4.dp))
+        }
 
         SectionTitle("JioFiber / AirFiber")
         ToggleCard {

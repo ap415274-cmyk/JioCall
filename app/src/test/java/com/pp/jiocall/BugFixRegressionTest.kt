@@ -57,7 +57,6 @@ class BugFixRegressionTest {
             transport = Transport.UDP,
             host = "127.0.0.1",
             port = 50699,
-            trustAll = false,
             onMessage = {},
             onClosed = {},
         )
@@ -82,7 +81,6 @@ class BugFixRegressionTest {
             transport = Transport.UDP,
             host = "127.0.0.1",
             port = 5060,
-            trustAll = false,
             onMessage = { parsed.add(it) },
             onClosed = {},
         )

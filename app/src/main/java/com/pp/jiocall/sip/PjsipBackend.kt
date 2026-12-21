@@ -5,7 +5,9 @@ import android.util.Log
 import android.view.Surface
 import com.pp.jiocall.data.Account
 import com.pp.jiocall.data.AppSettings
+import com.pp.jiocall.data.IpVersion
 import com.pp.jiocall.data.PhoneUtils
+import com.pp.jiocall.data.SrtpMode
 import com.pp.jiocall.data.Transport
 import com.pp.jiocall.data.splitHostPort
 import com.pp.jiocall.jio.JioClient
@@ -51,10 +53,15 @@ import org.pjsip.pjsua2.OnRegStateParam
 import org.pjsip.pjsua2.OnTransportStateParam
 import org.pjsip.pjsua2.pjsip_transport_state
 import org.pjsip.pjsua2.pjsip_tsx_state_e
+import org.pjsip.pjsua2.IntVector
 import org.pjsip.pjsua2.SipHeader
 import org.pjsip.pjsua2.SipHeaderVector
 import org.pjsip.pjsua2.SipTxOption
+import org.pjsip.pjsua2.SrtpOpt
+import org.pjsip.pjsua2.StringVector
 import org.pjsip.pjsua2.TransportConfig
+import org.pjsip.pjsua2.pjmedia_srtp_keying_method
+import org.pjsip.pjsua2.pjsua_ipv6_use
 import org.pjsip.pjsua2.VideoPreview
 import org.pjsip.pjsua2.VideoPreviewOpParam
 import org.pjsip.pjsua2.VideoWindow
@@ -111,11 +118,13 @@ internal object PjsipRuntime {
     private val loadAttempted = AtomicBoolean(false)
     @Volatile private var librariesLoaded = false
     @Volatile private var initialized = false
+    /** True when Settings has STUN servers, so the SDP public address is not forced. */
+    @Volatile var stunConfigured: Boolean = false
+        private set
     @Volatile private var endpoint: Endpoint? = null
     @Volatile private var logWriter: LogWriter? = null
 
     private var tlsTransportId: Int = -1
-    private var tlsVerifiedTransportId: Int = -1
     private var tcpTransportId: Int = -1
     private var udpTransportId: Int = -1
     @Volatile var defaultCaptureDevId: Int = -1
@@ -164,7 +173,12 @@ internal object PjsipRuntime {
         return librariesLoaded
     }
 
-    fun ensureInitialized(preferredCodecs: List<String>, context: Context? = null): Endpoint? = synchronized(lock) {
+    fun ensureInitialized(
+        preferredCodecs: List<String>,
+        context: Context? = null,
+        userAgent: String = "JUICEJFV-1.3.32",
+        stunServers: List<String> = emptyList(),
+    ): Endpoint? = synchronized(lock) {
         if (!isAvailable()) return@synchronized null
         endpoint?.let { ep ->
             if (initialized) {
@@ -219,7 +233,15 @@ internal object PjsipRuntime {
             }
             logWriter = writer
             epConfig.logConfig.writer = writer
-            epConfig.uaConfig.userAgent = "JUICEJFV-1.3.32"
+            epConfig.uaConfig.userAgent = userAgent.trim().ifEmpty { "JUICEJFV-1.3.32" }
+            if (stunServers.isNotEmpty()) {
+                runCatching {
+                    val servers = StringVector()
+                    stunServers.take(8).forEach { servers.add(it) }
+                    epConfig.uaConfig.stunServer = servers
+                    stunConfigured = true
+                }.onFailure { Log.w(TAG, "cannot set STUN servers: ${it.message}") }
+            }
 
             epConfig.medConfig.apply {
                 sndAutoCloseTime = 5
@@ -255,26 +277,10 @@ internal object PjsipRuntime {
 
             ep.libInit(epConfig)
 
-            // Local Jio routers have a self-signed certificate, so the transport
-            // used for private/local hosts trusts it. Public servers use a second
-            // TLS transport that verifies certificates against the system CA store.
-            val tlsCfg = TransportConfig().apply {
-                port = 0L
-                tlsConfig.verifyServer = false
-                tlsConfig.verifyClient = false
-            }
+            // TLS does not check the server certificate: Jio routers and many SIP
+            // servers use self-signed certificates.
             tlsTransportId = runCatching {
-                ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, tlsCfg)
-            }.getOrDefault(-1)
-            tlsVerifiedTransportId = runCatching {
-                val caFile = context?.let { writeSystemCaBundle(it) } ?: return@runCatching -1
-                val verifiedCfg = TransportConfig().apply {
-                    port = 0L
-                    tlsConfig.caListFile = caFile.absolutePath
-                    tlsConfig.verifyServer = true
-                    tlsConfig.verifyClient = false
-                }
-                ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, verifiedCfg)
+                ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS, tlsNoVerifyConfig())
             }.getOrDefault(-1)
 
             val tcpCfg = TransportConfig().apply { port = 0L }
@@ -286,6 +292,18 @@ internal object PjsipRuntime {
             udpTransportId = runCatching {
                 ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_UDP, udpCfg)
             }.getOrDefault(-1)
+
+            // IPv6 transports, so an account set to prefer or use IPv6 can reach its
+            // server. They are best-effort: a device without IPv6 just skips them.
+            runCatching {
+                ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_UDP6, TransportConfig().apply { port = 0L })
+            }
+            runCatching {
+                ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TCP6, TransportConfig().apply { port = 0L })
+            }
+            runCatching {
+                ep.transportCreate(pjsip_transport_type_e.PJSIP_TRANSPORT_TLS6, tlsNoVerifyConfig())
+            }
 
             ep.libStart()
             configureCodecsLocked(ep, preferredCodecs)
@@ -310,62 +328,17 @@ internal object PjsipRuntime {
             .getOrNull()
     }
 
-    fun transportIdFor(transport: Transport, host: String = ""): Int = when (transport) {
-        Transport.TLS -> if (!isLocalHostName(host) && tlsVerifiedTransportId >= 0) {
-            tlsVerifiedTransportId
-        } else {
-            tlsTransportId
-        }
+    fun transportIdFor(transport: Transport): Int = when (transport) {
+        Transport.TLS -> tlsTransportId
         Transport.TCP -> tcpTransportId
         Transport.UDP -> udpTransportId
     }
 
-    private fun writeSystemCaBundle(context: Context): java.io.File? = runCatching {
-        val file = java.io.File(context.cacheDir, "system-ca.pem")
-        val maxAgeMs = 7L * 24 * 60 * 60 * 1000
-        if (file.exists() && file.length() > 0L &&
-            System.currentTimeMillis() - file.lastModified() < maxAgeMs
-        ) return@runCatching file
-        val store = java.security.KeyStore.getInstance("AndroidCAStore").apply { load(null) }
-        val builder = StringBuilder()
-        for (alias in store.aliases()) {
-            val cert = store.getCertificate(alias) ?: continue
-            val encoded = android.util.Base64.encodeToString(cert.encoded, android.util.Base64.NO_WRAP)
-            builder.append("-----BEGIN CERTIFICATE-----\n")
-            for (chunk in encoded.chunked(64)) builder.append(chunk).append('\n')
-            builder.append("-----END CERTIFICATE-----\n")
-        }
-        if (builder.isEmpty()) return@runCatching null
-        file.writeText(builder.toString())
-        file
-    }.getOrNull()
-
-    private fun isLocalHostName(raw: String): Boolean {
-        if (raw.isBlank()) return false
-        var host = raw.trim()
-        val sipIdx = host.indexOf("sip:", ignoreCase = true)
-        if (sipIdx >= 0) host = host.substring(sipIdx + 4)
-        host = host.substringBefore(';').substringBefore('>').trim()
-        if (host.contains('@')) host = host.substringAfterLast('@')
-        if (host.startsWith("[")) {
-            host = host.substringAfter('[').substringBefore(']')
-        } else if (host.count { it == ':' } == 1) {
-            host = host.substringBefore(':')
-        }
-        val lower = host.lowercase(java.util.Locale.ROOT)
-        if (lower.isEmpty()) return false
-        if (lower == "localhost" || lower == "jiofiber.local.html" || lower.endsWith(".local")) return true
-        if (lower == "::1" || lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) return true
-        val parts = lower.split('.')
-        if (parts.size == 4) {
-            val nums = parts.map { it.toIntOrNull() ?: return false }
-            if (nums.any { it !in 0..255 }) return false
-            val a = nums[0]
-            val b = nums[1]
-            return a == 127 || a == 10 || (a == 192 && b == 168) ||
-                (a == 172 && b in 16..31) || (a == 169 && b == 254)
-        }
-        return false
+    /** TLS transport settings that accept any server certificate. */
+    private fun tlsNoVerifyConfig(): TransportConfig = TransportConfig().apply {
+        port = 0L
+        tlsConfig.verifyServer = false
+        tlsConfig.verifyClient = false
     }
 
     /** A successful REGISTER proves the transport is usable again. */
@@ -423,38 +396,39 @@ internal object PjsipRuntime {
                     "AMR-NB (div_s assert in the decoder post-filter)",
             )
         }
-        val desired = preferredCodecs.mapNotNull { Codec.fromSetting(it) }
-            .filterNot { it.isAmr && !NATIVE_AMR_USABLE }
-            .ifEmpty { listOf(Codec.PCMA, Codec.PCMU) }
+        // Every codec name in Settings, not only the four the built-in RTP stack
+        // knows: a custom SIP server may offer Opus, G.722, iLBC and so on.
+        val desired = preferredCodecs.map { codecBaseName(it) }
+            .filterNot { isAmrName(it) && !NATIVE_AMR_USABLE }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .ifEmpty { listOf("pcma", "pcmu") }
 
         val list = ep.codecEnum2()
         for (i in 0 until list.size) {
             val id = list[i].codecId ?: continue
             val oldPrio = list[i].priority
-            val lower = id.lowercase(Locale.US)
-            val codecType = when {
-                lower.contains("amr-wb") -> Codec.AMR_WB
-                lower.contains("amr") -> Codec.AMR_NB
-                lower.contains("pcma") -> Codec.PCMA
-                lower.contains("pcmu") -> Codec.PCMU
-                else -> null
-            }
+            val base = codecBaseName(id)
+            // Video codecs keep their priority; only audio is reordered here.
+            if (base in VIDEO_CODEC_NAMES) continue
 
-            val rank = if (codecType != null) desired.indexOf(codecType) else -1
+            val rank = desired.indexOf(base)
             val prio: Short = when {
                 rank >= 0 -> (255 - rank * 20).coerceIn(80, 255).toShort()
-                codecType == Codec.PCMA -> 50
-                codecType == Codec.PCMU -> 45
-                else -> 0
+                base == "pcma" -> 50
+                base == "pcmu" -> 45
+                // Keep other audio codecs available at low priority, so a server that
+                // offers only these can still set up a call.
+                else -> 10
             }
-            Log.i(TAG, "Codec[$i] id=$id oldPrio=$oldPrio newPrio=$prio type=$codecType")
+            Log.i(TAG, "Codec[$i] id=$id oldPrio=$oldPrio newPrio=$prio base=$base")
             runCatching { ep.codecSetPriority(id, prio) }
 
-            if (codecType == Codec.AMR_WB || codecType == Codec.AMR_NB) {
+            if (isAmrName(base)) {
                 runCatching {
                     val param = ep.codecGetParam(id) ?: return@runCatching
                     param.info?.let { info ->
-                        val bps = if (codecType == Codec.AMR_WB) 23850L else 12200L
+                        val bps = if (base == "amr-wb") 23850L else 12200L
                         info.avgBps = bps
                         info.maxBps = bps
                     }
@@ -466,13 +440,13 @@ internal object PjsipRuntime {
                             add(CodecFmtp().apply { name = "octet-align"; setVal("1") })
                             add(CodecFmtp().apply { name = "mode-change-capability"; setVal("2") })
                             add(CodecFmtp().apply { name = "max-red"; setVal("0") })
-                            if (codecType == Codec.AMR_NB) {
+                            if (base != "amr-wb") {
                                 add(CodecFmtp().apply { name = "mode-set"; setVal("0,1,2,3,4,5,6,7") })
                             }
                         }
                         val decVec = CodecFmtpVector().apply {
                             add(CodecFmtp().apply { name = "octet-align"; setVal("1") })
-                            if (codecType == Codec.AMR_NB) {
+                            if (base != "amr-wb") {
                                 add(CodecFmtp().apply { name = "mode-set"; setVal("0,1,2,3,4,5,6,7") })
                             }
                         }
@@ -484,6 +458,21 @@ internal object PjsipRuntime {
             }
         }
     }
+
+    /** Name part of a codec id or setting, e.g. "OPUS/48000/2" -> "opus". */
+    private fun codecBaseName(raw: String): String {
+        val name = raw.trim().substringBefore('/').lowercase(Locale.US)
+        return when (name) {
+            "amr-wb", "amrwb" -> "amr-wb"
+            "amr", "amr-nb", "amrnb" -> "amr"
+            else -> name
+        }
+    }
+
+    private fun isAmrName(base: String): Boolean = base == "amr-wb" || base == "amr"
+
+    /** Video codecs whose priority is left alone by the audio codec setup. */
+    private val VIDEO_CODEC_NAMES = setOf("h264", "h265", "hevc", "h263", "h263p", "vp8", "vp9", "av1")
 
     private fun configureVideoLocked(ep: Endpoint, context: Context? = null) {
         runCatching {
@@ -732,7 +721,12 @@ internal class PjsipAccountSession(
             return
         }
 
-        val ep = PjsipRuntime.ensureInitialized(settings().codecs(), context)
+        val ep = PjsipRuntime.ensureInitialized(
+            preferredCodecs = settings().codecs(),
+            context = context,
+            userAgent = settings().userAgent,
+            stunServers = settings().stunList(),
+        )
         if (ep == null) {
             publishReg(RegState.FAILED, "PJSIP engine failed to load", 500)
             return
@@ -786,21 +780,17 @@ internal class PjsipAccountSession(
             stop(unregister = true)
             return
         }
-        val endpointChanged = old.server != updated.server ||
-            old.proxy != updated.proxy ||
-            old.domain != updated.domain ||
-            old.transport != updated.transport
-        val authChanged = old.username != updated.username ||
-            old.password != updated.password ||
-            old.authId != updated.authId
+        // Rebuild the pjsua account when any setting that reaches pjsua changes:
+        // server, credentials, SRTP, ICE, IP version, headers, number template and so on.
+        val configChanged = buildAccountKey(old) != buildAccountKey(updated)
 
         if (hasLiveCall() && pjAccount != null) {
-            if (endpointChanged || authChanged) {
+            if (configChanged) {
                 pendingReconnectAfterCall = true
             }
             return
         }
-        if (pjAccount == null || endpointChanged || authChanged || registrationState != RegState.REGISTERED) {
+        if (pjAccount == null || configChanged || registrationState != RegState.REGISTERED) {
             start(forceRecreate = true)
         } else {
             scope.launch { probeRegistration() }
@@ -974,6 +964,14 @@ internal class PjsipAccountSession(
                                 },
                             )
                         }
+                    }
+                    for ((name, value) in parseHeaderLines(account.headers)) {
+                        prm.txOption.headers.add(
+                            SipHeader().apply {
+                                hName = name
+                                hValue = value
+                            },
+                        )
                     }
                     if (account.hideCid) {
                         // Match RusTone mod.rs:703: apply Anonymous From only on outgoing INVITE,
@@ -1327,20 +1325,51 @@ internal class PjsipAccountSession(
                         accCfg.sipConfig.proxies.add("sip:${formatHost(pHost)}:$pPort$trSuffix;lr")
                     }
                 }
-                val tid = PjsipRuntime.transportIdFor(
-                    cfgAccount.transport,
-                    cfgAccount.proxies().firstOrNull() ?: cfgAccount.server,
-                )
-                if (tid >= 0) {
-                    accCfg.sipConfig.transportId = tid
+                // IPv4 accounts (and the default) keep the explicit transport choice, so the
+                // Jio transports stay exactly as before. An account that prefers IPv6 lets
+                // pjsua pick the transport for the server address.
+                if (!cfgAccount.ipVersion.usesIpv6) {
+                    val tid = PjsipRuntime.transportIdFor(cfgAccount.transport)
+                    if (tid >= 0) {
+                        accCfg.sipConfig.transportId = tid
+                    }
+                }
+                if (cfgAccount.ipVersion != IpVersion.DEFAULT) {
+                    val v6 = when (cfgAccount.ipVersion) {
+                        IpVersion.IPV4 -> pjsua_ipv6_use.PJSUA_IPV6_DISABLED
+                        IpVersion.PREFER_IPV4 -> pjsua_ipv6_use.PJSUA_IPV6_ENABLED_PREFER_IPV4
+                        IpVersion.PREFER_IPV6 -> pjsua_ipv6_use.PJSUA_IPV6_ENABLED_PREFER_IPV6
+                        IpVersion.IPV6 -> pjsua_ipv6_use.PJSUA_IPV6_ENABLED_USE_IPV6_ONLY
+                        IpVersion.DEFAULT -> pjsua_ipv6_use.PJSUA_IPV6_DISABLED
+                    }
+                    accCfg.sipConfig.ipv6Use = v6
+                    accCfg.mediaConfig.ipv6Use = v6
                 }
 
                 if (cfgAccount.password.isNotEmpty() || cfgAccount.authUser().isNotEmpty()) {
+                    // With initial auth the credential realm must be the home domain (or the
+                    // server host), as RusTone's auth_realm() does; otherwise any realm is fine.
+                    val realm = if (cfgAccount.initialAuth) {
+                        val raw = cfgAccount.domain.trim().ifEmpty { cfgAccount.server.trim() }
+                        splitHostPort(raw, cfgAccount.defaultPort()).first.ifEmpty { "*" }
+                    } else {
+                        "*"
+                    }
                     accCfg.sipConfig.authCreds.add(
-                        AuthCredInfo("Digest", "*", cfgAccount.authUser(), 0, cfgAccount.password),
+                        AuthCredInfo("Digest", realm, cfgAccount.authUser(), 0, cfgAccount.password),
                     )
+                    accCfg.sipConfig.authInitialEmpty = cfgAccount.initialAuth
                 }
 
+                // The user's own headers, one "Name: Value" per line, go on REGISTER.
+                for ((name, value) in parseHeaderLines(cfgAccount.headers)) {
+                    accCfg.regConfig.headers.add(
+                        SipHeader().apply {
+                            hName = name
+                            hValue = value
+                        },
+                    )
+                }
                 if (isJioAccount(cfgAccount)) {
                     accCfg.regConfig.headers.add(
                         SipHeader().apply {
@@ -1374,25 +1403,53 @@ internal class PjsipAccountSession(
                 accCfg.callConfig.timerMinSESec = 90L
                 accCfg.callConfig.timerSessExpiresSec = 1800L
 
-                accCfg.natConfig.sipOutboundUse = 1
+                // RFC 5626 outbound is what the Jio router expects. Other servers get the
+                // RusTone default (off); the NAT rewrite switch is the separate option for them.
+                val jio = isJioAccount(cfgAccount)
+                accCfg.natConfig.sipOutboundUse = if (jio) 1 else 0
                 accCfg.natConfig.sipOutboundInstanceId = "<$instanceId>"
                 accCfg.natConfig.udpKaIntervalSec = cfgAccount.keepAlive.coerceIn(0, 300).toLong()
                 // Match RusTone (`allow_rewrite = false`): avoid unsolicited mid-call Contact/Via/SDP rewrites on Jio ONT.
-                accCfg.natConfig.viaRewriteUse = 0
-                accCfg.natConfig.contactRewriteUse = 0
-                accCfg.natConfig.sdpNatRewriteUse = 0
+                val rewrite = if (cfgAccount.allowRewrite) 1 else 0
+                accCfg.natConfig.viaRewriteUse = rewrite
+                accCfg.natConfig.contactRewriteUse = if (cfgAccount.allowRewrite) 2 else 0
+                accCfg.natConfig.sdpNatRewriteUse = rewrite
                 accCfg.natConfig.mediaStunUse = 0
                 accCfg.natConfig.sipStunUse = 0
+                if (cfgAccount.ice) {
+                    accCfg.natConfig.iceEnabled = true
+                }
+                // MWI only for plain SIP accounts that set a voicemail number.
+                if (cfgAccount.voicemailNumber.isNotBlank() && !jio) {
+                    accCfg.mwiConfig.enabled = true
+                }
 
-                accCfg.mediaConfig.transportConfig.publicAddress = ""
+                accCfg.mediaConfig.transportConfig.publicAddress =
+                    if (!PjsipRuntime.stunConfigured) cfgAccount.publicAddr.trim() else ""
                 accCfg.mediaConfig.transportConfig.boundAddress = ""
                 // Match RusTone / PJSIP default RTP port base (4000, outside Android's ephemeral range)
                 // instead of hardcoded 52000; match streamKa=false and lockCodec=true so IMS SBCs
                 // don't see unsolicited empty KA RTP packets or multi-codec ambiguity.
                 accCfg.mediaConfig.transportConfig.port = 4_000L
                 accCfg.mediaConfig.transportConfig.portRange = 200L
-                accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_DISABLED
                 accCfg.mediaConfig.srtpSecureSignaling = 0
+                when (cfgAccount.srtp) {
+                    SrtpMode.DISABLED -> accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_DISABLED
+                    SrtpMode.OPTIONAL -> accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_OPTIONAL
+                    SrtpMode.MANDATORY -> accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_MANDATORY
+                    SrtpMode.DTLS, SrtpMode.DTLS_SDES -> {
+                        accCfg.mediaConfig.srtpUse = pjmedia_srtp_use.PJMEDIA_SRTP_MANDATORY
+                        accCfg.mediaConfig.rtcpMuxEnabled = true
+                        val opt = SrtpOpt()
+                        val keyings = IntVector()
+                        keyings.add(pjmedia_srtp_keying_method.PJMEDIA_SRTP_KEYING_DTLS_SRTP)
+                        if (cfgAccount.srtp == SrtpMode.DTLS_SDES) {
+                            keyings.add(pjmedia_srtp_keying_method.PJMEDIA_SRTP_KEYING_SDES)
+                        }
+                        opt.keyings = keyings
+                        accCfg.mediaConfig.srtpOpt = opt
+                    }
+                }
                 accCfg.mediaConfig.streamKaEnabled = false
                 // Like RusTone (pjsua default): do not send an UPDATE during early media to
                 // lock the codec. The Jio router leaves that UPDATE unanswered, and a cancel
@@ -1434,11 +1491,20 @@ internal class PjsipAccountSession(
         acct.domain,
         acct.server,
         acct.proxy,
+        acct.publicAddr,
         acct.transport.name,
         acct.displayName,
         acct.hideCid.toString(),
         acct.registerRefresh.toString(),
         acct.keepAlive.toString(),
+        acct.srtp.name,
+        acct.ice.toString(),
+        acct.ipVersion.name,
+        acct.initialAuth.toString(),
+        acct.numberUri,
+        acct.headers,
+        acct.allowRewrite.toString(),
+        acct.voicemailNumber,
     ).joinToString("|")
 
     private fun hasLiveCall(): Boolean = calls.values.any {
@@ -1447,11 +1513,22 @@ internal class PjsipAccountSession(
     }
 
     private fun buildDialTargetUri(number: String): String {
-        val domain = account.dialHost()
-        val base = if (number.contains('@')) "sip:$number" else "sip:$number@$domain"
+        val base = account.dialUri(number)
         val tr = transportSuffix(account.transport)
         return if (base.contains("transport=", true)) "<$base>" else "<$base$tr>"
     }
+
+    /** Lines of "Name: Value" from the account's headers field; bad lines are skipped. */
+    private fun parseHeaderLines(text: String): List<Pair<String, String>> =
+        text.lineSequence().mapNotNull { raw ->
+            val line = raw.trim()
+            if (line.isEmpty() || line.startsWith("#")) return@mapNotNull null
+            val colon = line.indexOf(':')
+            if (colon <= 0) return@mapNotNull null
+            val name = line.substring(0, colon).trim()
+            val value = line.substring(colon + 1).trim()
+            if (name.isEmpty()) null else name to value
+        }.toList()
 
     private fun transportSuffix(t: Transport): String = when (t) {
         Transport.UDP -> ""

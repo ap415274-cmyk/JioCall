@@ -194,6 +194,11 @@ class MainActivity : ComponentActivity() {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                             add(Manifest.permission.BLUETOOTH_CONNECT)
                         }
+                        // Android 17+ blocks LAN traffic (custom SIP servers on the local network)
+                        // until this permission is granted.
+                        if (Build.VERSION.SDK_INT >= 37) {
+                            add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                        }
                     }.filter {
                         ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
                     }

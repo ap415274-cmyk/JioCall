@@ -6,7 +6,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -26,7 +25,6 @@ internal class SipTransport(
     private val transport: Transport,
     private val host: String,
     private val port: Int,
-    private val trustAll: Boolean,
     private val onMessage: (SipMessage) -> Unit,
     private val onClosed: (String) -> Unit,
     private val debugLogging: Boolean = false,
@@ -86,8 +84,9 @@ internal class SipTransport(
                 raw.soTimeout = 8_000
                 raw.connect(InetSocketAddress(address, port), 5_000)
                 val socket: Socket = if (transport == Transport.TLS) {
-                    val useRouterTrust = trustAll && (address.isSiteLocalAddress || address.isLoopbackAddress || isIpv6Ula(address))
-                    val factory: SSLSocketFactory = if (useRouterTrust) trustAllFactory() else SSLSocketFactory.getDefault() as SSLSocketFactory
+                    // TLS does not check the server certificate: many SIP servers and
+                    // Jio routers use self-signed certificates.
+                    val factory: SSLSocketFactory = trustAllFactory()
                     val ssl = factory.createSocket(raw, host, port, true) as SSLSocket
                     // Restrict to TLS 1.2+ BEFORE the handshake — setting it after has no effect.
                     runCatching { ssl.enabledProtocols = arrayOf("TLSv1.2", "TLSv1.3") }
@@ -282,12 +281,6 @@ internal class SipTransport(
     private fun contentLength(head: String): Int =
         (Regex("(?im)^(?:Content-Length|l)\\s*:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toIntOrNull() ?: 0)
             .coerceIn(0, MAX_SIP_BODY_BYTES)
-
-    private fun isIpv6Ula(address: InetAddress): Boolean {
-        val v6 = address as? Inet6Address ?: return false
-        val first = v6.address.firstOrNull()?.toInt() ?: return false
-        return (first and 0xFE) == 0xFC
-    }
 
     private fun startDaemon(name: String, body: () -> Unit): Thread =
         Thread({

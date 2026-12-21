@@ -3,6 +3,7 @@ package com.pp.jiocall.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,11 +22,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -43,6 +47,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.pp.jiocall.data.Account
+import com.pp.jiocall.data.IpVersion
+import com.pp.jiocall.data.SrtpMode
 import com.pp.jiocall.data.Transport
 import com.pp.jiocall.sip.AccountStatus
 import com.pp.jiocall.sip.RegState
@@ -191,6 +197,13 @@ fun AccountEditorScreen(
         mutableStateOf(shown.toString())
     }
     var keepAlive by rememberSaveable(original.id) { mutableStateOf(original.keepAlive.toString()) }
+    var srtpName by rememberSaveable(original.id) { mutableStateOf(original.srtp.name) }
+    var ice by rememberSaveable(original.id) { mutableStateOf(original.ice) }
+    var ipVersionName by rememberSaveable(original.id) { mutableStateOf(original.ipVersion.name) }
+    var initialAuth by rememberSaveable(original.id) { mutableStateOf(original.initialAuth) }
+    var numberUri by rememberSaveable(original.id) { mutableStateOf(original.numberUri) }
+    var headers by rememberSaveable(original.id) { mutableStateOf(original.headers) }
+    var allowRewrite by rememberSaveable(original.id) { mutableStateOf(original.allowRewrite) }
     var enabled by rememberSaveable(original.id) { mutableStateOf(original.enabled) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showHideCidDialog by remember { mutableStateOf(false) }
@@ -235,6 +248,13 @@ fun AccountEditorScreen(
         // Jio accounts are kept at 300 s; other manual accounts may use up to 3600.
         registerRefresh = registerRefresh.toIntOrNull()?.coerceIn(60, if (original.isJio()) 300 else 3_600) ?: 300,
         keepAlive = keepAlive.toIntOrNull()?.coerceIn(0, 3_600) ?: 15,
+        srtp = SrtpMode.entries.firstOrNull { it.name == srtpName } ?: original.srtp,
+        ice = ice,
+        ipVersion = IpVersion.entries.firstOrNull { it.name == ipVersionName } ?: original.ipVersion,
+        initialAuth = initialAuth,
+        numberUri = numberUri.trim(),
+        headers = headers.trim(),
+        allowRewrite = allowRewrite,
         enabled = enabled,
     )
 
@@ -381,6 +401,63 @@ fun AccountEditorScreen(
             }
         }
 
+        SectionTitle("Media & Security")
+        FieldGroup {
+            ChoiceField(
+                label = "SRTP encryption",
+                current = SrtpMode.entries.firstOrNull { it.name == srtpName }?.label.orEmpty(),
+                options = SrtpMode.entries.map { it.label to it.name },
+            ) { srtpName = it }
+            FieldGroup {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        Text("ICE", style = MaterialTheme.typography.bodyLarge)
+                        Hint("Find a working media path. Needs STUN servers in Settings")
+                    }
+                    Switch(checked = ice, onCheckedChange = { ice = it })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Rewrite NAT addresses", style = MaterialTheme.typography.bodyLarge)
+                        Hint("Rewrite Via, Contact and SDP with the address the server sees")
+                    }
+                    Switch(checked = allowRewrite, onCheckedChange = { allowRewrite = it })
+                }
+            }
+            Hint("Jio accounts work best with SRTP off and these switches unchanged.")
+        }
+
+        SectionTitle("Advanced")
+        FieldGroup {
+            ChoiceField(
+                label = "IP version",
+                current = IpVersion.entries.firstOrNull { it.name == ipVersionName }?.label.orEmpty(),
+                options = IpVersion.entries.map { it.label to it.name },
+            ) { ipVersionName = it }
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.weight(1f)) {
+                    Text("Empty initial auth header", style = MaterialTheme.typography.bodyLarge)
+                    Hint("Some IMS servers want an Authorization header before they challenge")
+                }
+                Switch(checked = initialAuth, onCheckedChange = { initialAuth = it })
+            }
+            Field(
+                numberUri,
+                { numberUri = it },
+                "Number URI template",
+                "sip:{number};user=phone@{domain}",
+            )
+            OutlinedTextField(
+                value = headers,
+                onValueChange = { headers = it },
+                label = { Text("Custom headers") },
+                placeholder = { Text("Name: Value, one per line") },
+                minLines = 2,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Hint("The template fills {number} and {domain}. Custom headers go on REGISTER and outgoing INVITE.")
+        }
+
         SectionTitle("Calling")
         FieldGroup {
             Field(dialingPrefix, { dialingPrefix = it }, "Dialling prefix", "Added to every number")
@@ -437,6 +514,33 @@ fun AccountEditorScreen(
         }
         Spacer(Modifier.height(24.dp))
     }
+    }
+}
+
+/** Button that opens a small menu, used for the account's enum settings. */
+@Composable
+private fun ChoiceField(
+    label: String,
+    current: String,
+    options: List<Pair<String, String>>,
+    onSelect: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
+            Text("$label: $current", maxLines = 1)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (text, value) ->
+                DropdownMenuItem(
+                    text = { Text(text) },
+                    onClick = {
+                        expanded = false
+                        onSelect(value)
+                    },
+                )
+            }
+        }
     }
 }
 

@@ -31,6 +31,11 @@ local.properties
 /*.txt
 /*.py
 
+# SIP integration test scratch (self-signed key and logs)
+/test-sip/certs/
+/test-sip/*.log
+/test-sip/__pycache__/
+
 # Release signing secrets (keep private keys out of git)
 *.jks
 *.keystore

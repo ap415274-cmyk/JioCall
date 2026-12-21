@@ -347,7 +347,6 @@ class SipAccount(
                 transport = account.transport,
                 host = host,
                 port = port,
-                trustAll = account.provisioning != null,
                 onMessage = ::handle,
                 onClosed = { reason -> dropConnection(reason, created) },
                 debugLogging = debugLogEnabled,
@@ -2930,9 +2929,8 @@ class SipAccount(
 
     /** The Request-URI for a dialled number, with the account's transport. */
     private fun dialTarget(number: String): String {
-        val domain = account.dialHost()
-        val target = if (number.contains('@')) "sip:$number" else "sip:$number@$domain"
-        return if (target.contains("transport=")) target else target + transportSuffix()
+        val base = account.dialUri(number)
+        return if (base.contains("transport=")) base else base + transportSuffix()
     }
 
     /**

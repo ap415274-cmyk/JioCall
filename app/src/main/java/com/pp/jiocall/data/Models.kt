@@ -20,6 +20,38 @@ enum class Transport(val label: String) {
     }
 }
 
+/** SRTP media encryption mode. */
+enum class SrtpMode(val label: String, val wire: String) {
+    DISABLED("Off", "disabled"),
+    OPTIONAL("Optional", "optional"),
+    MANDATORY("Required", "mandatory"),
+    DTLS("DTLS-SRTP", "dtls"),
+    DTLS_SDES("DTLS or SDES", "dtls-sdes");
+
+    companion object {
+        fun from(value: String?): SrtpMode =
+            entries.firstOrNull { it.wire.equals(value, true) || it.name.equals(value, true) } ?: DISABLED
+    }
+}
+
+/** Which IP versions an account reaches its server over. */
+enum class IpVersion(val label: String, val wire: String) {
+    /** Leave the engine default as it is (what Jio accounts use). */
+    DEFAULT("Default", "default"),
+    IPV4("IPv4 only", "ipv4"),
+    PREFER_IPV4("Prefer IPv4", "prefer-ipv4"),
+    PREFER_IPV6("Prefer IPv6", "prefer-ipv6"),
+    IPV6("IPv6 only", "ipv6");
+
+    /** True when the account may use IPv6 addresses. */
+    val usesIpv6: Boolean get() = this == PREFER_IPV6 || this == IPV6
+
+    companion object {
+        fun from(value: String?): IpVersion =
+            entries.firstOrNull { it.wire.equals(value, true) || it.name.equals(value, true) } ?: DEFAULT
+    }
+}
+
 /** Which credentials the router hands out. */
 enum class JioMode(val label: String, val wire: String) {
     /** Issued without an OTP; they expire and can be requested again. */
@@ -98,6 +130,20 @@ data class Account(
     val registerRefresh: Int = 300,
     /** Keep-alive interval, seconds (0 disables it). */
     val keepAlive: Int = 15,
+    /** SRTP media encryption mode. */
+    val srtp: SrtpMode = SrtpMode.DISABLED,
+    /** Use ICE for media when STUN servers are set in Settings. */
+    val ice: Boolean = false,
+    /** Which IP versions the account uses for signalling and media. */
+    val ipVersion: IpVersion = IpVersion.DEFAULT,
+    /** Send an empty Authorization header before the first challenge (IMS). */
+    val initialAuth: Boolean = false,
+    /** Dial URI template, `{number}` and `{domain}`; empty for sip:{number}@{domain}. */
+    val numberUri: String = "",
+    /** Extra headers, one per line: Name: Value (added to REGISTER and outgoing INVITE). */
+    val headers: String = "",
+    /** Rewrite Via/Contact/SDP with the address the server sees. */
+    val allowRewrite: Boolean = false,
     val enabled: Boolean = true,
     val provisioning: Provisioning? = null,
 ) {
@@ -132,6 +178,17 @@ data class Account(
     /** The host dialled requests go to: the account domain, as RusTone's
      *  `sip_uri()` does, falling back to the identity's host. */
     fun dialHost(): String = domain.trim().ifEmpty { host() }
+
+    /** The Request-URI for a dialled number, before the account's transport suffix. */
+    fun dialUri(number: String): String {
+        val template = numberUri.trim()
+        if (template.isNotEmpty() && !number.contains('@')) {
+            val filled = template.replace("{number}", number).replace("{domain}", dialHost())
+            val lower = filled.lowercase(Locale.ROOT)
+            return if (lower.startsWith("sip:") || lower.startsWith("sips:")) filled else "sip:$filled"
+        }
+        return if (number.contains('@')) "sip:$number" else "sip:$number@${dialHost()}"
+    }
 
     /** The name to show: label, else display name, else username, else server. */
     fun title(): String = listOf(label, displayName, username, server)
@@ -186,6 +243,13 @@ data class Account(
         put("public_addr", publicAddr)
         put("register_refresh", registerRefresh)
         put("keep_alive", keepAlive)
+        put("srtp", srtp.wire)
+        put("ice", ice)
+        put("ip_version", ipVersion.wire)
+        put("initial_auth", initialAuth)
+        put("number_uri", numberUri)
+        put("headers", headers)
+        put("allow_rewrite", allowRewrite)
         put("enabled", enabled)
         put("provisioning", provisioning?.toJson() ?: JSONObject.NULL)
     }
@@ -209,6 +273,13 @@ data class Account(
             publicAddr = o.optString("public_addr", ""),
             registerRefresh = o.optInt("register_refresh", 300),
             keepAlive = o.optInt("keep_alive", 15),
+            srtp = SrtpMode.from(o.optString("srtp", "disabled")),
+            ice = o.optBoolean("ice", false),
+            ipVersion = IpVersion.from(o.optString("ip_version", "default")),
+            initialAuth = o.optBoolean("initial_auth", false),
+            numberUri = o.optString("number_uri", ""),
+            headers = o.optString("headers", ""),
+            allowRewrite = o.optBoolean("allow_rewrite", false),
             enabled = o.optBoolean("enabled", true),
             provisioning = Provisioning.fromJson(o.opt("provisioning") as? JSONObject),
         )
@@ -248,7 +319,17 @@ data class AppSettings(
     val forwardingNumber: String = "",
     /** Custom dial plan rules (Linksys/Cisco format, e.g. <0:91>x. or x.). */
     val customDialPlan: String = "",
+    /** STUN servers, space-separated. Empty turns STUN off. */
+    val stunServers: String = "",
+    /** User-Agent header the SIP engine sends. */
+    val userAgent: String = "JUICEJFV-1.3.32",
 ) {
+    /** STUN servers as a list, up to 8 entries. */
+    fun stunList(): List<String> = stunServers.split(Regex("[,\\s]+"))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(8)
+
     fun codecs(): List<String> = audioCodecs.split(Regex("[,\\s]+"))
         .map { it.trim().uppercase() }
         .filter { it.isNotEmpty() }
@@ -268,6 +349,8 @@ data class AppSettings(
         put("forwarding", forwarding)
         put("forwarding_number", forwardingNumber)
         put("custom_dial_plan", customDialPlan)
+        put("stun_servers", stunServers)
+        put("user_agent", userAgent)
     }
 
     companion object {
@@ -286,6 +369,8 @@ data class AppSettings(
             forwarding = o.optBoolean("forwarding", false),
             forwardingNumber = o.optString("forwarding_number", ""),
             customDialPlan = o.optString("custom_dial_plan", ""),
+            stunServers = o.optString("stun_servers", ""),
+            userAgent = o.optString("user_agent", AppSettings().userAgent),
         )
     }
 }

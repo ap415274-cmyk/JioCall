@@ -399,7 +399,7 @@ class App : Application() {
 
     /**
      * Checks GitHub while the app waits for incoming calls in the background.
-     * Runs at most once per day and posts one update notification.
+     * Runs at most once every six hours and posts one update notification.
      */
     fun checkForUpdateInBackground() {
         if (pausedForTest || isUiForeground) return
