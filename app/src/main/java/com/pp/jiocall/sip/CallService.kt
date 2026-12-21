@@ -36,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -61,6 +62,7 @@ class CallService : Service() {
     private var cachedAvatarBitmap: Bitmap? = null
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var callJob: Job? = null
+    private var updateCheckJob: Job? = null
     private var keepAliveScheduled = false
     private var keepAliveReceiverRegistered = false
     private var keepAliveWakeLock: PowerManager.WakeLock? = null
@@ -78,6 +80,7 @@ class CallService : Service() {
                 val app = application as? App
                 if (app != null) {
                     app.onKeepAliveHeartbeat { releaseShortWakeLock() }
+                    app.checkForUpdateInBackground()
                 } else {
                     releaseShortWakeLock()
                 }
@@ -103,6 +106,15 @@ class CallService : Service() {
         keepAliveReceiverRegistered = true
         scheduleNextKeepAliveAlarm()
         observeCall()
+        scheduleBackgroundUpdateCheck()
+    }
+
+    private fun scheduleBackgroundUpdateCheck() {
+        if (updateCheckJob?.isActive == true) return
+        updateCheckJob = serviceScope.launch {
+            delay(15_000L)
+            (application as? App)?.checkForUpdateInBackground()
+        }
     }
 
     private fun observeCall() {
@@ -186,6 +198,7 @@ class CallService : Service() {
     override fun onDestroy() {
         if (activeInstance === this) activeInstance = null
         callJob?.cancel()
+        updateCheckJob?.cancel()
         cancelKeepAliveAlarm()
         if (keepAliveReceiverRegistered) {
             runCatching { unregisterReceiver(keepAliveReceiver) }

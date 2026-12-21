@@ -2,6 +2,7 @@ package com.pp.jiocall.data
 
 import android.content.Context
 import com.pp.jiocall.sip.CallRecorder
+import com.pp.jiocall.update.UpdateInfo
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -137,6 +138,64 @@ class Store(context: Context) {
         prefs.edit().remove(KEY_CONTACTS).apply()
     }
 
+    // ------------------------------------------------------------ app updates
+
+    fun updateLastCheckAt(): Long = synchronized(lock) {
+        prefs.getLong(KEY_UPDATE_LAST_CHECK_AT, 0L)
+    }
+
+    fun setUpdateLastCheckAt(value: Long) = synchronized(lock) {
+        prefs.edit().putLong(KEY_UPDATE_LAST_CHECK_AT, value).apply()
+    }
+
+    fun notifiedUpdateVersion(): String? = synchronized(lock) {
+        prefs.getString(KEY_UPDATE_NOTIFIED_VERSION, null)
+    }
+
+    fun setNotifiedUpdateVersion(version: String?) = synchronized(lock) {
+        val editor = prefs.edit()
+        if (version.isNullOrBlank()) {
+            editor.remove(KEY_UPDATE_NOTIFIED_VERSION)
+        } else {
+            editor.putString(KEY_UPDATE_NOTIFIED_VERSION, version)
+        }
+        editor.apply()
+    }
+
+    fun savePendingUpdate(info: UpdateInfo) = synchronized(lock) {
+        val json = JSONObject()
+            .put("versionName", info.versionName)
+            .put("title", info.title)
+            .put("releaseNotes", info.releaseNotes)
+            .put("apkUrl", info.apkUrl)
+            .put("apkSize", info.apkSize)
+            .put("apkSha256", info.apkSha256 ?: JSONObject.NULL)
+        prefs.edit().putString(KEY_UPDATE_PENDING, json.toString()).apply()
+    }
+
+    fun loadPendingUpdate(): UpdateInfo? = synchronized(lock) {
+        val raw = prefs.getString(KEY_UPDATE_PENDING, null) ?: return null
+        runCatching {
+            val json = JSONObject(raw)
+            UpdateInfo(
+                versionName = json.getString("versionName"),
+                title = json.optString("title", ""),
+                releaseNotes = json.optString("releaseNotes", ""),
+                apkUrl = json.getString("apkUrl"),
+                apkSize = json.optLong("apkSize", 0L),
+                apkSha256 = if (json.has("apkSha256") && !json.isNull("apkSha256")) {
+                    json.optString("apkSha256").takeIf { it.isNotBlank() }
+                } else {
+                    null
+                },
+            )
+        }.getOrNull()
+    }
+
+    fun clearPendingUpdate() = synchronized(lock) {
+        prefs.edit().remove(KEY_UPDATE_PENDING).apply()
+    }
+
     private companion object {
         const val KEY_ACCOUNTS = "accounts"
         const val KEY_SETTINGS = "settings"
@@ -144,6 +203,9 @@ class Store(context: Context) {
         const val KEY_CONTACTS = "contacts"
         const val KEY_FULL_SCREEN_ASK_DISMISSED = "full_screen_ask_dismissed"
         const val KEY_STORAGE_ASK_DISMISSED = "storage_ask_dismissed"
+        const val KEY_UPDATE_LAST_CHECK_AT = "update_last_check_at"
+        const val KEY_UPDATE_NOTIFIED_VERSION = "update_notified_version"
+        const val KEY_UPDATE_PENDING = "update_pending"
         const val MAX_CALLS = 200
     }
 }

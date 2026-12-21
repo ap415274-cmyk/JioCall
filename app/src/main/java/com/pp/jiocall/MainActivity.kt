@@ -106,6 +106,8 @@ import com.pp.jiocall.ui.DiagnosticsScreen
 import com.pp.jiocall.ui.DialerScreen
 import com.pp.jiocall.ui.RecentsScreen
 import com.pp.jiocall.ui.SettingsScreen
+import com.pp.jiocall.ui.UpdateDialogHost
+import com.pp.jiocall.ui.UpdateViewModel
 import com.pp.jiocall.ui.components.OngoingCallBanner
 import com.pp.jiocall.ui.theme.JioCallTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -115,6 +117,7 @@ class MainActivity : ComponentActivity() {
     private val openCallRequest = MutableStateFlow(0)
     private val answerCallRequest = MutableStateFlow(0)
     private val openRecentsRequest = MutableStateFlow(0)
+    private val openUpdateRequest = MutableStateFlow(0)
     private val autoCallRequest = MutableStateFlow<Pair<String, Boolean>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -205,6 +208,7 @@ class MainActivity : ComponentActivity() {
                 val openCallTrigger by openCallRequest.collectAsStateWithLifecycle()
                 val answerCallTrigger by answerCallRequest.collectAsStateWithLifecycle()
                 val openRecentsTrigger by openRecentsRequest.collectAsStateWithLifecycle()
+                val openUpdateTrigger by openUpdateRequest.collectAsStateWithLifecycle()
                 val autoCall by autoCallRequest.collectAsStateWithLifecycle()
                 MainContent(
                     viewModel = viewModel,
@@ -213,9 +217,11 @@ class MainActivity : ComponentActivity() {
                     openCallTrigger = openCallTrigger,
                     answerCallTrigger = answerCallTrigger,
                     openRecentsTrigger = openRecentsTrigger,
+                    openUpdateTrigger = openUpdateTrigger,
                     autoCall = if (permissionsChecked) autoCall else null,
                     onExternalNumberConsumed = { intentNumber.value = null },
                     onAnswerCallConsumed = { answerCallRequest.value = 0 },
+                    onOpenUpdateConsumed = { openUpdateRequest.value = 0 },
                     onAutoCallConsumed = { autoCallRequest.value = null },
                 )
                 if (showStorageAsk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -306,6 +312,11 @@ class MainActivity : ComponentActivity() {
         (application as? App)?.onAppForegrounded()
     }
 
+    override fun onStop() {
+        super.onStop()
+        (application as? App)?.onAppBackgrounded()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -330,6 +341,10 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_RECENTS, false)) {
             openRecentsRequest.value += 1
             intent.removeExtra(com.pp.jiocall.sip.CallService.EXTRA_OPEN_RECENTS)
+        }
+        if (intent.getBooleanExtra(com.pp.jiocall.update.UpdateNotifier.EXTRA_OPEN_UPDATE, false)) {
+            openUpdateRequest.value += 1
+            intent.removeExtra(com.pp.jiocall.update.UpdateNotifier.EXTRA_OPEN_UPDATE)
         }
         val autoNumber = intent.getStringExtra(com.pp.jiocall.sip.CallService.EXTRA_AUTO_CALL_NUMBER)
         if (!autoNumber.isNullOrBlank()) {
@@ -378,11 +393,14 @@ private fun MainContent(
     openCallTrigger: Int = 0,
     answerCallTrigger: Int = 0,
     openRecentsTrigger: Int = 0,
+    openUpdateTrigger: Int = 0,
     autoCall: Pair<String, Boolean>? = null,
     onExternalNumberConsumed: () -> Unit = {},
     onAnswerCallConsumed: () -> Unit = {},
+    onOpenUpdateConsumed: () -> Unit = {},
     onAutoCallConsumed: () -> Unit = {},
 ) {
+    val updateViewModel: UpdateViewModel = viewModel()
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val calls by viewModel.calls.collectAsStateWithLifecycle()
     val contacts by viewModel.contacts.collectAsStateWithLifecycle()
@@ -545,6 +563,12 @@ private fun MainContent(
             viewModel.markMissedCallsSeen()
             route = null
             pagerScope.launch { pagerState.animateScrollToPage(1) }
+        }
+    }
+    LaunchedEffect(openUpdateTrigger) {
+        if (openUpdateTrigger > 0) {
+            updateViewModel.openUpdateFromNotification()
+            onOpenUpdateConsumed()
         }
     }
     LaunchedEffect(autoCall) {
@@ -1006,6 +1030,7 @@ private fun MainContent(
                     .padding(horizontal = 16.dp, vertical = 56.dp),
             )
         }
+        UpdateDialogHost(enabled = call == null, viewModel = updateViewModel)
     }
 
     BackHandler(enabled = route != null) {

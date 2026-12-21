@@ -49,7 +49,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.14-release.apk`](releases/JioCall-v1.14-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.15-release.apk`](releases/JioCall-v1.15-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -99,6 +99,12 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.15
+- **Built-in GitHub Update Checker**: Opens from **Settings -> App updates**. Checks the latest GitHub release with numeric version comparison, shows release notes, downloads the signed APK with a SHA-256 check, and opens the Android installer. The app also checks once when it opens.
+- **Background Update Notifications**: While JioCall waits for incoming calls in the background, it checks GitHub at most once per day (one-hour retry after a failure, skipped during active calls). When a newer release exists, it posts one notification on the separate **App Updates** channel with release notes and an **Update now** action. Tapping the notification opens the app and the update dialog directly.
+- **Safe Update Flow**: Pending updates are saved across app restarts, notifications are cancelled when the update dialog opens, and the notification uses its own ID and channel so call and missed-call notifications are not changed. Existing Settings manual check still works at any time.
+- **Verification**: 5 `UpdateChecker` unit tests pass. The GitHub check, update dialog, download, install permission, and installer flow were tested on `emulator-5554` and a Samsung SM-G990B2. No dialling or call behaviour was changed.
 
 ### What's New in v1.14
 - **JioFiber Router Stability**: Turned off early-dialog codec locking (`lockCodecEnabled = false`) so pjsua stops sending an UPDATE during ringing. The Jio router left that UPDATE unanswered, and a cancel at ringing then crashed the router voice service. Also kept pjsua's default REGISTER retry intervals (60 s first retry, then 5 min) instead of the 15/5/3 s overrides, so a failing router is not hit every few seconds.
@@ -254,7 +260,7 @@ Declared in [`AndroidManifest.xml`](app/src/main/AndroidManifest.xml):
 - **Network & Local Provisioning**: `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE` (cleartext HTTP restricted in [`network_security_config.xml`](app/src/main/res/xml/network_security_config.xml) solely to local ONT endpoints `jiofiber.local.html`, `192.168.29.1`, `192.168.31.1`, and localhost/emulator).
 - **Audio, Video & Calls**: `RECORD_AUDIO`, `CAMERA`, `MODIFY_AUDIO_SETTINGS`, `BLUETOOTH_CONNECT`, `WAKE_LOCK`, `VIBRATE`, `MANAGE_OWN_CALLS`.
 - **Recordings & Storage**: `MANAGE_EXTERNAL_STORAGE` (optional, for saving directly to `Music/JioCall` with legacy `WRITE_EXTERNAL_STORAGE`/`READ_EXTERNAL_STORAGE` bounds), `READ_MEDIA_AUDIO`.
-- **Contacts & Background Reliability**: `READ_CONTACTS`, `POST_NOTIFICATIONS`, `USE_FULL_SCREEN_INTENT`, `FOREGROUND_SERVICE*`, `RECEIVE_BOOT_COMPLETED`.
+- **Contacts, Notifications & Background Reliability**: `READ_CONTACTS`, `POST_NOTIFICATIONS`, `REQUEST_INSTALL_PACKAGES` (for in-app update installs), `USE_FULL_SCREEN_INTENT`, `FOREGROUND_SERVICE*`, `RECEIVE_BOOT_COMPLETED`.
 
 ---
 

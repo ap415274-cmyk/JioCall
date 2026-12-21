@@ -427,6 +427,7 @@ fun SettingsScreen(
         }
 
         SectionTitle("About")
+        UpdateSection()
         Card(
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
             shape = RoundedCornerShape(18.dp),

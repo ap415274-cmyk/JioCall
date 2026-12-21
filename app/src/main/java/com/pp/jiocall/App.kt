@@ -29,6 +29,8 @@ import com.pp.jiocall.jio.JioRouter
 import com.pp.jiocall.sip.CallService
 import com.pp.jiocall.sip.RegState
 import com.pp.jiocall.sip.SipEngine
+import com.pp.jiocall.update.UpdateChecker
+import com.pp.jiocall.update.UpdateNotifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -77,11 +79,14 @@ class App : Application() {
     private var lastStatusText: String? = null
     private var engineStarted = false
     @Volatile private var pausedForTest = false
+    @Volatile var isUiForeground: Boolean = false
+        private set
     private val cooldownUntil = ConcurrentHashMap<Long, Long>()
     private val refused4xxUntil = ConcurrentHashMap<Long, Long>()
     private val lastRenewSuccessAt = ConcurrentHashMap<Long, Long>()
     private val lastPermanentRenewAt = ConcurrentHashMap<Long, Long>()
     private val renewMutex = Mutex()
+    private val updateCheckMutex = Mutex()
 
     val deviceName: String by lazy { JioClient.defaultDeviceName() }
 
@@ -373,6 +378,7 @@ class App : Application() {
      * the foreground after long background or Doze periods.
      */
     fun onAppForegrounded() {
+        isUiForeground = true
         if (pausedForTest) return
         reloadFromStoreIfNeeded()
         if (settingsFlow.value.backgroundService && accountsFlow.value.any { it.enabled }) {
@@ -380,6 +386,59 @@ class App : Application() {
         }
         startNetworkWatcher()
         triggerRecovery(clearNetworkBackoff = true, forceProbe = true, awaitCompletion = false)
+    }
+
+    fun onAppBackgrounded() {
+        isUiForeground = false
+        if (pausedForTest) return
+        reloadFromStoreIfNeeded()
+        if (settingsFlow.value.backgroundService && accountsFlow.value.any { it.enabled }) {
+            checkForUpdateInBackground()
+        }
+    }
+
+    /**
+     * Checks GitHub while the app waits for incoming calls in the background.
+     * Runs at most once per day and posts one update notification.
+     */
+    fun checkForUpdateInBackground() {
+        if (pausedForTest || isUiForeground) return
+        scope.launch {
+            updateCheckMutex.withLock {
+                if (pausedForTest || isUiForeground) return@withLock
+                val activeCall = engine.call.value
+                if (activeCall != null && !activeCall.finished) return@withLock
+                val now = System.currentTimeMillis()
+                val last = store.updateLastCheckAt()
+                if (now - last < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return@withLock
+                val version = UpdateChecker.installedVersionName(this@App)
+                if (version.isBlank()) return@withLock
+                val result = UpdateChecker.checkLatest(version)
+                result.fold(
+                    onSuccess = { info ->
+                        store.setUpdateLastCheckAt(now)
+                        if (info != null) {
+                            store.savePendingUpdate(info)
+                            if (store.notifiedUpdateVersion() != info.versionName) {
+                                if (UpdateNotifier.show(this@App, info)) {
+                                    store.setNotifiedUpdateVersion(info.versionName)
+                                }
+                            }
+                        } else {
+                            store.clearPendingUpdate()
+                            store.setNotifiedUpdateVersion(null)
+                            UpdateNotifier.cancel(this@App)
+                        }
+                    },
+                    onFailure = { error ->
+                        Log.w("JioCallApp", "Background update check failed: ${error.message}")
+                        store.setUpdateLastCheckAt(
+                            now - UpdateChecker.AUTO_CHECK_INTERVAL_MS + UpdateChecker.RETRY_INTERVAL_MS,
+                        )
+                    },
+                )
+            }
+        }
     }
 
     /**
