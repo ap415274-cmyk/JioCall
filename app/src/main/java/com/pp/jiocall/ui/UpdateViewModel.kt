@@ -51,7 +51,9 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
      * Runs an automatic check every time the app comes to the foreground, at
      * most once per [UpdateChecker.AUTO_CHECK_INTERVAL_MS]. A pending release
      * saved by the background checker opens the update dialog immediately,
-     * without any network round-trip.
+     * without waiting for the network — and the check still runs afterwards
+     * (when the floor allows) so a *newer* release replaces the shown one
+     * instead of being shadowed by it (pending 1.17 while GitHub has 1.18).
      *
      * The five-minute floor (not the old six hours) exists only to stay under
      * GitHub's rate limit — it can never hide a release for more than five
@@ -64,7 +66,7 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         if (pending != null) {
             UpdateNotifier.cancel(context)
             _state.value = UpdateState.UpdateAvailable(pending)
-            return
+            // Fall through: refresh against GitHub so a newer release wins.
         }
         val last = store?.updateLastCheckAt() ?: 0L
         if (System.currentTimeMillis() - last < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return
@@ -77,14 +79,22 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         checkInternal(manual)
     }
 
+    private var checkInFlight = false
+
     private fun checkInternal(manual: Boolean) {
+        if (checkInFlight) return
+        checkInFlight = true
+        // An auto refresh that arrives while the dialog is already up must not
+        // blank it: its job is to replace the shown release with a newer one.
+        val refreshingShown = !manual && _state.value is UpdateState.UpdateAvailable
         viewModelScope.launch {
-            _state.value = UpdateState.Checking
+            if (!refreshingShown) _state.value = UpdateState.Checking
             val result = UpdateChecker.checkLatest(currentVersion)
             val store = this@UpdateViewModel.store
             val now = System.currentTimeMillis()
             result.fold(
                 onSuccess = { info ->
+                    checkInFlight = false
                     if (store != null) {
                         store.setUpdateLastCheckAt(now)
                         if (info != null) {
@@ -102,15 +112,20 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 },
                 onFailure = {
+                    checkInFlight = false
                     if (!manual && store != null) {
                         store.setUpdateLastCheckAt(
                             now - UpdateChecker.AUTO_CHECK_INTERVAL_MS + UpdateChecker.RETRY_INTERVAL_MS,
                         )
                     }
-                    _state.value = if (manual) {
-                        UpdateState.Failed("Could not check GitHub. Check your internet connection and try again.")
-                    } else {
-                        UpdateState.Idle
+                    _state.value = when {
+                        manual -> UpdateState.Failed(
+                            "Could not check GitHub. Check your internet connection and try again.",
+                        )
+                        // Keep the dialog that is already showing; a failed
+                        // refresh must not hide a known update.
+                        refreshingShown -> _state.value
+                        else -> UpdateState.Idle
                     }
                 },
             )
