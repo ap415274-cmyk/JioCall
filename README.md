@@ -74,7 +74,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.17-release.apk`](releases/JioCall-v1.17-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.18-release.apk`](releases/JioCall-v1.18-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -134,6 +134,11 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.18
+- **Update Check Overhaul**: The app now checks GitHub **every time it opens or returns to the foreground** (the old six-hour throttle could hide a brand-new release until you tapped *Check for updates* in Settings). While the background service waits for incoming calls, a dedicated **5-minute check loop** runs and posts an **update notification** — one per version — so you hear about a new release even if you never open the app.
+- **Rate-Limit Safe**: All automatic checks share one five-minute floor (GitHub allows 60 requests/hour), pending updates still open the dialog instantly without any network round-trip, and a failed check retries after one hour. The manual **Settings → Check for updates** button stays unlimited.
+- **Verification**: `testDebugUnitTest` and `lintDebug` pass. End-to-end on `emulator-5554` against the real GitHub API: app open → check → *Update available* dialog on the first attempt; backgrounded service → 5-minute loop → update notification `id=45` with the dedupe flag set; Settings manual check → dialog. Logcat clean.
 
 ### What's New in v1.17
 - **Airtel, BSNL & Other Fiber Buttons**: The Accounts screen now has an **Airtel · BSNL · other fiber** section next to the Jio auto-connect button. Tap your carrier to get a step-by-step guide for copying the SIP credentials out of your ONT's VoIP page — including built-in tips to ask AI or search YouTube for a walkthrough of your ONT model — then **Add SIP account by hand** opens the editor pre-filled (label + UDP transport) so you can paste the values and start calling.
