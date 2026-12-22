@@ -104,6 +104,7 @@ import com.pp.jiocall.ui.ConnectScreen
 import com.pp.jiocall.ui.ContactsScreen
 import com.pp.jiocall.ui.DiagnosticsScreen
 import com.pp.jiocall.ui.DialerScreen
+import com.pp.jiocall.ui.Isp
 import com.pp.jiocall.ui.RecentsScreen
 import com.pp.jiocall.ui.SettingsScreen
 import com.pp.jiocall.ui.UpdateDialogHost
@@ -928,6 +929,7 @@ private fun MainContent(
                                     statuses = statuses,
                                     onAdd = { route = Route.Editor(Account(), true) },
                                     onConnect = { route = Route.Connect },
+                                    onAddIsp = { isp -> route = Route.Editor(isp.preset(), true) },
                                     onEdit = { route = Route.Editor(it, false) },
                                     onToggle = { account, enabled -> viewModel.setEnabled(account, enabled) },
                                     onDelete = { viewModel.deleteAccount(it.id) },

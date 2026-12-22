@@ -74,7 +74,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.16-release.apk`](releases/JioCall-v1.16-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.17-release.apk`](releases/JioCall-v1.17-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -109,6 +109,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 ## Features
 
 ### 🌐 Any Fiber: Airtel, BSNL & BYO SIP Credentials
+- **One-tap carrier guides (new in v1.17)**: On **Accounts**, tap **Airtel**, **BSNL** or **Other** under *Airtel · BSNL · other fiber* — a dialog walks you through pulling the SIP details out of your ONT (with AI / YouTube walkthrough tips per ONT model), then **Add SIP account by hand** opens the editor pre-filled so calls start as soon as you paste the values.
 - **Airtel Xstream Fiber**: Enter the SIP credentials from your Airtel ONT's **Voice / VoIP** page — username `+91<landline>`, auth user `+91<landline>@<circle>.ims.airtel.in`, realm and the regional SBC proxy. Standard IMS over **UDP `:5060`** with **PCMA** audio, so no Jio-specific headers are required.
 - **BSNL Bharat Fibre**: Enter the SIP credentials from your BSNL ONT's **VoIP** page — username `+91<STD><number>`, realm `<circle>.ftth.ims.bsnl.in` (or `ftth.utims.bsnl.in`), and the voice server address. Plain RFC 3261 SIP; your password normally comes from your LCO or BSNL 1500.
 - **Any other ISP, PBX or VoIP provider**: Full **SIP `UDP` / `TCP` / `TLS`** client with MD5 Digest auth, custom headers, number URI templates, SRTP/DTLS, ICE and STUN — works against Asterisk, FreePBX, Grandstream, VoIP.ms or any standards-compliant server.
@@ -133,6 +134,11 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.17
+- **Airtel, BSNL & Other Fiber Buttons**: The Accounts screen now has an **Airtel · BSNL · other fiber** section next to the Jio auto-connect button. Tap your carrier to get a step-by-step guide for copying the SIP credentials out of your ONT's VoIP page — including built-in tips to ask AI or search YouTube for a walkthrough of your ONT model — then **Add SIP account by hand** opens the editor pre-filled (label + UDP transport) so you can paste the values and start calling.
+- **Guided Setup Dialog**: Each carrier shows its expected realm format (`<circle>.ims.airtel.in`, `<circle>.ftth.ims.bsnl.in`), where to find the ONT login (`192.168.1.1` / `192.168.100.1`, sticker), which tab to open (Voice / VoIP / SIP), who to ask for the missing password (Airtel 121, BSNL 1500 / LCO), and a reminder to put **PCMA** first in Settings → Codecs.
+- **Verification**: `testDebugUnitTest` and `lintDebug` pass; installed and launched on `emulator-5554`.
 
 ### What's New in v1.16
 - **Custom SIP Server Options**: Every account now has a **Media & Security** section (**SRTP encryption** Off / Optional / Required / DTLS-SRTP / DTLS or SDES, **ICE**, **Rewrite NAT addresses**) and an **Advanced** section (**IP version**, **Empty initial auth header**, **Number URI template**, **Custom headers** on REGISTER and outgoing INVITE) in the account editor. **Settings** also has a new **SIP Network** section for STUN servers and User-Agent.

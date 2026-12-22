@@ -53,18 +53,39 @@ import com.pp.jiocall.data.Transport
 import com.pp.jiocall.sip.AccountStatus
 import com.pp.jiocall.sip.RegState
 
+/** Carriers with no automatic provisioning: the user fetches the SIP
+ *  credentials from the ONT's web page once and enters them by hand. */
+enum class Isp(val title: String, val short: String, val realmHint: String) {
+    AIRTEL("Airtel Xstream Fiber", "Airtel", "<circle>.ims.airtel.in"),
+    BSNL("BSNL Bharat Fibre", "BSNL", "<circle>.ftth.ims.bsnl.in"),
+    OTHER("Any other fiber / PBX", "Other", "your provider's SIP domain");
+
+    /** A fresh account for this carrier: plain manual entry over UDP, which
+     *  is what Airtel / BSNL speak (PCMA audio — put PCMA first in Settings). */
+    fun preset(): Account = Account(
+        label = when (this) {
+            AIRTEL -> "Airtel Fiber"
+            BSNL -> "BSNL Fiber"
+            OTHER -> "SIP"
+        },
+        transport = Transport.UDP,
+    )
+}
+
 @Composable
 fun AccountsScreen(
     accounts: List<Account>,
     statuses: Map<Long, AccountStatus>,
     onAdd: () -> Unit,
     onConnect: () -> Unit,
+    onAddIsp: (Isp) -> Unit,
     onEdit: (Account) -> Unit,
     onToggle: (Account, Boolean) -> Unit,
     onDelete: (Account) -> Unit,
     onRenew: ((Account) -> Unit)? = null,
     onBack: (() -> Unit)? = null,
 ) {
+    var help by remember { mutableStateOf<Isp?>(null) }
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background,
@@ -150,15 +171,112 @@ fun AccountsScreen(
 
         Spacer(Modifier.height(12.dp))
         Button(onClick = onConnect, modifier = Modifier.fillMaxWidth()) {
-            Text("Connect JioFiber / AirFiber")
+            Text("Connect JioFiber / AirFiber (auto)")
         }
         Spacer(Modifier.height(6.dp))
         OutlinedButton(onClick = onAdd, modifier = Modifier.fillMaxWidth()) {
             Text("Add SIP account by hand")
         }
         Hint("Router accounts get their server, user and password from the router; the fields stay locked in the editor.")
+
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("Airtel · BSNL · other fiber")
+        Hint(
+            "These carriers have no auto-setup. Tap yours to see how to copy the SIP " +
+                "details out of your ONT (ask AI or YouTube for a walkthrough of your ONT " +
+                "model), then fill them in and your calls start.",
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Isp.entries.forEach { isp ->
+                OutlinedButton(
+                    onClick = { help = isp },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(isp.short, maxLines = 1)
+                }
+            }
+        }
         Spacer(Modifier.height(24.dp))
     }
+    }
+
+    help?.let { isp ->
+        IspHelpDialog(
+            isp = isp,
+            onAdd = {
+                help = null
+                onAddIsp(isp)
+            },
+            onDismiss = { help = null },
+        )
+    }
+}
+
+/** One-time guide for a carrier with no auto-provisioning, then hands the
+ *  user a pre-filled account editor. */
+@Composable
+private fun IspHelpDialog(isp: Isp, onAdd: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(isp.title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "JioCall can't read these automatically — copy the SIP details from " +
+                        "your ONT once, then paste them in:",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                IspStep("1", "Connect your phone to this fiber's Wi-Fi (same network as the ONT).")
+                IspStep(
+                    "2",
+                    "In a browser open your ONT's page — usually 192.168.1.1 or 192.168.100.1 " +
+                        "(login is printed on the sticker).",
+                )
+                IspStep(
+                    "3",
+                    "Open the Voice / VoIP / SIP tab and copy: Server (proxy), Username, " +
+                        "Password and Realm/Domain.",
+                )
+                IspStep(
+                    "4",
+                    "Stuck? Ask AI, or search YouTube for \"<your ONT model> VoIP SIP " +
+                        "settings\" — every model has a walkthrough.",
+                )
+                IspStep(
+                    "5",
+                    "No password shown? It's not in the ONT — ask your ISP " +
+                        "(Airtel 121, BSNL 1500 / your LCO).",
+                )
+                IspStep(
+                    "6",
+                    "Realm is usually ${isp.realmHint}. Afterwards put PCMA (G.711 A-law) " +
+                        "first in Settings → Codecs — these carriers don't use AMR.",
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onAdd) { Text("Add SIP account by hand") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun IspStep(n: String, text: String) {
+    Row(verticalAlignment = Alignment.Top) {
+        Text(
+            n,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(end = 8.dp),
+        )
+        Text(text, style = MaterialTheme.typography.bodySmall)
     }
 }
 
