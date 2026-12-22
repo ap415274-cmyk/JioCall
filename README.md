@@ -4,9 +4,9 @@
 
 # JioCall
 
-**Native Android SIP / VoIP Dialer with PJSIP 2.17 (`libpjsua2.so`) & Automatic JioFiber / JioAirFiber Provisioning**
+**Native Android SIP / VoIP Dialer with PJSIP 2.17 (`libpjsua2.so`) — Automatic JioFiber Provisioning, plus Airtel, BSNL & *any* SIP fiber**
 
-*Open-source JioJoin alternative built with **native C/C++ PJSIP (`PJSUA2 2.17`)**, **Kotlin**, and **Jetpack Compose** — make and receive landline VoIP calls (`AMR` / `PCMA` / `PCMU`) from your Android phone over Wi-Fi.*
+*Open-source JioJoin alternative built with **native C/C++ PJSIP (`PJSUA2 2.17`)**, **Kotlin**, and **Jetpack Compose** — make and receive landline VoIP calls (`AMR` / `PCMA` / `PCMU`) from your Android phone over Wi-Fi. **On Jio it connects automatically; on Airtel, BSNL or any other fiber it connects with the SIP credentials your ISP gives you.***
 
 [![Latest Release](https://img.shields.io/github/v/release/ap415274-cmyk/JioCall?label=Release&color=1A73E8&style=flat-square)](https://github.com/ap415274-cmyk/JioCall/releases/latest)
 [![GitHub Downloads](https://img.shields.io/github/downloads/ap415274-cmyk/JioCall/total?label=Downloads&color=2E7D32&style=flat-square)](https://github.com/ap415274-cmyk/JioCall/releases)
@@ -17,10 +17,12 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](gradle/libs.versions.toml)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](gradle/libs.versions.toml)
 [![PJSIP](https://img.shields.io/badge/Native%20Engine-PJSIP%202.17%20(libpjsua2)-orange?style=flat-square)](#tech-stack--requirements)
+[![ISP Support](https://img.shields.io/badge/ISP%20Support-Jio%20%C2%B7%20Airtel%20%C2%B7%20BSNL%20%C2%B7%20Any%20SIP-0B5FFF?style=flat-square&logoColor=white)](#works-with-airtel-bsnl-and-any-sip-fiber)
 
 [Website](https://ap415274-cmyk.github.io/JioCall/) •
 [Download APK](#download--install) •
 [Screenshots](#screenshots) •
+**[Works With Any Fiber](#works-with-airtel-bsnl-and-any-sip-fiber)** •
 [Features](#features) •
 [How It Works](#how-jiofiber--jioairfiber-provisioning-works) •
 [Build From Source](#build-from-source) •
@@ -35,11 +37,34 @@
 
 ---
 
+🌐
+
+## Works With Airtel BSNL and Any SIP Fiber
+
+**Not on Jio? JioCall still works.** It's a complete SIP dialer — bring the credentials your ISP gives you.
+
+> [!TIP]
+> ## 📡 Three ways to connect
+>
+> | ISP / Fiber | Setup | What you need |
+> | --- | --- | --- |
+> | 🟢 **JioFiber / JioAirFiber** | **Fully automatic** — one tap | Nothing. JioCall finds your ONT and provisions itself (no OTP in Temporary mode). |
+> | 🔵 **Airtel Xstream Fiber** | **Bring your own SIP credentials** | SIP username, password, realm & proxy from your Airtel ONT's **Voice / VoIP** page (e.g. `+91XXXXXXXXXX@<circle>.ims.airtel.in`) |
+> | 🔵 **BSNL Bharat Fibre** | **Bring your own SIP credentials** | SIP username, password & server from your BSNL ONT's **VoIP** page (e.g. `mp.ftth.ims.bsnl.in`) — password usually comes from your LCO / 1500 |
+> | 🔵 **Any other fiber, PBX or VoIP provider** | **Bring your own SIP credentials** | Any standard **SIP `UDP` / `TCP` / `TLS`** server — Asterisk, FreePBX, Grandstream, VoIP.ms, your office PBX… |
+>
+> **Open _Accounts → + →_ paste your credentials → dial.** Works on the same native PJSIP engine, with recording, video, diagnostics and the full dialer UI.
+>
+> **Why this matters:** Jio is the only Indian fiber ISP that hands out credentials automatically. Airtel and BSNL keep them behind your ONT's web page — JioCall doesn't need any hack for them, it just needs the values you already have access to.
+
+---
+
 ## Why Switch from JioJoin to JioCall?
 
 If you're tired of bloated apps, dropped landline calls, missing recordings, or clunky SIP setup on JioFiber / JioAirFiber — **JioCall** is built to be the cleanest, most capable open-source replacement on Android:
 
 - **Instant setup**: Auto-discovers your Jio ONT router (no-OTP **Temporary** mode or OTP-verified **Permanent** mode).
+- **Any fiber, not just Jio**: On **Airtel**, **BSNL**, or any other ISP, enter the SIP credentials you were given and call — no proprietary client, no vendor lock-in.
 - **Native C/C++ PJSIP 2.17**: Real `libpjsua2.so` signaling & adaptive jitter buffering — built for rock-solid audio and mid-call stability.
 - **Native H.264 video calling**: Direct video calls, peer upgrade handling, and camera-off slate streaming so calls don't drop.
 - **Silent local call recording**: Saved directly to `Music/JioCall` with date/time filenames, seamless segment merging, inline scrubber playback, and sharing.
@@ -54,7 +79,9 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
    - **Permanent (`wifi`)**: One-time OTP verification sent to your registered mobile number.
-4. Or open **Accounts** to configure any standard **SIP (`UDP` / `TCP` / `TLS`)** PBX/VoIP provider.
+4. **On Airtel, BSNL or any other fiber / SIP provider**, skip step 3 — open **Accounts → +** and enter the SIP credentials your ISP gave you:
+   - **Server / Proxy**, **Username**, **Password**, **Realm/Domain**, and transport (`UDP` / `TCP` / `TLS`).
+   - Codec priority defaults to `AMR-WB, AMR, PCMA, PCMU` — for Airtel/BSNL move **PCMA (G.711 A-law)** to the top in **Settings → Codecs**.
 
 ---
 
@@ -80,6 +107,13 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 ---
 
 ## Features
+
+### 🌐 Any Fiber: Airtel, BSNL & BYO SIP Credentials
+- **Airtel Xstream Fiber**: Enter the SIP credentials from your Airtel ONT's **Voice / VoIP** page — username `+91<landline>`, auth user `+91<landline>@<circle>.ims.airtel.in`, realm and the regional SBC proxy. Standard IMS over **UDP `:5060`** with **PCMA** audio, so no Jio-specific headers are required.
+- **BSNL Bharat Fibre**: Enter the SIP credentials from your BSNL ONT's **VoIP** page — username `+91<STD><number>`, realm `<circle>.ftth.ims.bsnl.in` (or `ftth.utims.bsnl.in`), and the voice server address. Plain RFC 3261 SIP; your password normally comes from your LCO or BSNL 1500.
+- **Any other ISP, PBX or VoIP provider**: Full **SIP `UDP` / `TCP` / `TLS`** client with MD5 Digest auth, custom headers, number URI templates, SRTP/DTLS, ICE and STUN — works against Asterisk, FreePBX, Grandstream, VoIP.ms or any standards-compliant server.
+- **Same engine, same features**: Recording, native H.264 video, diagnostics, call history and the full dialer UI work identically regardless of carrier.
+- **Bring-your-own-credential model**: Jio is the only Indian fiber ISP that auto-provisions. For everyone else JioCall simply uses the credentials you already have — no router unlocking, no firmware hacks, no proprietary app.
 
 ### JioFiber & JioAirFiber Auto-Provisioning
 - **Zero-config ONT discovery**: Automatically probes `jiofiber.local.html`, the active IPv4 default gateway, `192.168.29.1`, and `192.168.31.1` on port `8080` (`/request_account`) via raw ONT-compatible HTTP/HTTPS ([`JioRouter`](app/src/main/java/com/pp/jiocall/jio/JioRouter.kt), [`JioClient`](app/src/main/java/com/pp/jiocall/jio/JioClient.kt), [`RouterHttp`](app/src/main/java/com/pp/jiocall/jio/RouterHttp.kt)).
@@ -178,6 +212,9 @@ flowchart LR
     A <-->|5. Native PJMEDIA RTP AMR / G.711| B
 ```
 
+> [!NOTE]
+> The auto-provisioning flow above is **Jio-specific** — Jio is the only carrier that exposes a local credential API on the ONT. On **Airtel**, **BSNL** or any other provider, steps 1–3 are replaced by credentials you enter once in **Accounts**, and registration goes straight to your ISP's SIP server (`UDP :5060`, `PCMA` codec) instead of the Jio ONT proxy (`TLS :5068`, `AMR`).
+
 ---
 
 ## Architecture
@@ -260,6 +297,10 @@ On Windows PowerShell, use `.\gradlew.bat` with `JAVA_HOME` set to JDK 17+ / And
   Verify your account was provisioned via **Connect JioFiber/AirFiber** (or re-connect in **Accounts**). Jio ONTs validate the device's deterministic `+sip.instance` UUID header alongside temporary/permanent credentials.
 - **No audio on a specific PBX / SIP server?**
   Open **Diagnostics** from the overflow menu to inspect negotiated SDP codecs and check codec preference order (`AMR-WB, AMR, PCMA, PCMU`) in **Settings**.
+- **Can I use this on Airtel / BSNL / another fiber instead of Jio?**
+  Yes. Open **Accounts → +** and enter the SIP credentials your ISP gave you (server/proxy, username, password, realm, transport). Jio's automatic provisioning is Jio-only — every other carrier is set up manually, once. See [Works With Any Fiber](#works-with-airtel-bsnl-and-any-sip-fiber).
+- **Registration fails on Airtel or BSNL?**
+  Check three things: **(1)** you are on the same LAN as the ONT and the voice VLAN is reachable (Airtel uses VLAN `660`, BSNL uses a circle-specific voice VLAN — a static route to the SIP server subnet may be required); **(2)** the realm matches your circle (`<circle>.ims.airtel.in` / `<circle>.ftth.ims.bsnl.in`); **(3)** **PCMA (G.711 A-law)** is the top codec — these carriers do not use AMR.
 
 ---
 
