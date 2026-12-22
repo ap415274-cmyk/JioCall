@@ -32,12 +32,14 @@ import com.pp.jiocall.App
 import com.pp.jiocall.MainActivity
 import com.pp.jiocall.R
 import com.pp.jiocall.data.CallLogEntry
+import com.pp.jiocall.update.UpdateChecker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -109,11 +111,19 @@ class CallService : Service() {
         scheduleBackgroundUpdateCheck()
     }
 
+    /** Checks GitHub for a new release while the service waits for incoming
+     *  calls: once shortly after the service starts, then every
+     *  [UpdateChecker.AUTO_CHECK_INTERVAL_MS] (5 min). The App-side throttle
+     *  and the one-notification-per-version guard keep this from ever spamming;
+     *  a found release is posted as an update notification. */
     private fun scheduleBackgroundUpdateCheck() {
         if (updateCheckJob?.isActive == true) return
         updateCheckJob = serviceScope.launch {
             delay(15_000L)
-            (application as? App)?.checkForUpdateInBackground()
+            while (isActive) {
+                (application as? App)?.checkForUpdateInBackground()
+                delay(UpdateChecker.AUTO_CHECK_INTERVAL_MS)
+            }
         }
     }
 

@@ -47,8 +47,10 @@ object UpdateChecker {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
 
-    /** Automatic checks run at most once every six hours. */
-    const val AUTO_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L
+    /** Automatic checks (foreground open and background service) run at most
+     *  once every five minutes. Keeps well under GitHub's 60 requests/hour
+     *  rate limit while a new release is never hidden for more than ~5 min. */
+    const val AUTO_CHECK_INTERVAL_MS = 5L * 60L * 1000L
     /** After a failed background check, try again in one hour. */
     const val RETRY_INTERVAL_MS = 60L * 60L * 1000L
 

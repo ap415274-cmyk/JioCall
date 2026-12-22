@@ -46,25 +46,28 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     val state: StateFlow<UpdateState> = _state.asStateFlow()
 
     private var downloadJob: Job? = null
-    private var autoCheckStarted = false
 
     /**
-     * Runs at most one automatic check per process. A pending release saved by
-     * the background checker opens the update dialog immediately.
+     * Runs an automatic check every time the app comes to the foreground, at
+     * most once per [UpdateChecker.AUTO_CHECK_INTERVAL_MS]. A pending release
+     * saved by the background checker opens the update dialog immediately,
+     * without any network round-trip.
      *
-     * The check itself always runs when the app opens: the six-hour background
-     * throttle must not hide a release published after the last background
-     * check (it used to, so a new version only showed after a manual check).
+     * The five-minute floor (not the old six hours) exists only to stay under
+     * GitHub's rate limit — it can never hide a release for more than five
+     * minutes, and the background service checks on the same floor anyway.
      */
-    fun autoCheckOnce() {
-        if (autoCheckStarted) return
-        autoCheckStarted = true
+    fun autoCheckOnForeground() {
+        val current = _state.value
+        if (current is UpdateState.Checking || current is UpdateState.Downloading) return
         val pending = pendingUpdateIfNewer()
         if (pending != null) {
             UpdateNotifier.cancel(context)
             _state.value = UpdateState.UpdateAvailable(pending)
             return
         }
+        val last = store?.updateLastCheckAt() ?: 0L
+        if (System.currentTimeMillis() - last < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return
         checkInternal(manual = false)
     }
 

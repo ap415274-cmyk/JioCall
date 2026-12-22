@@ -106,13 +106,19 @@ fun UpdateDialogHost(
 
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) viewModel.onResumeCheck()
+            when (event) {
+                // Every trip back to the app (cold start or return from
+                // background) re-checks GitHub for a newer release.
+                Lifecycle.Event.ON_START -> viewModel.autoCheckOnForeground()
+                Lifecycle.Event.ON_RESUME -> viewModel.onResumeCheck()
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(Unit) {
-        viewModel.autoCheckOnce()
+        viewModel.autoCheckOnForeground()
     }
     if (!enabled) return
 
