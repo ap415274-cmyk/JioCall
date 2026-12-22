@@ -51,6 +51,10 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * Runs at most one automatic check per process. A pending release saved by
      * the background checker opens the update dialog immediately.
+     *
+     * The check itself always runs when the app opens: the six-hour background
+     * throttle must not hide a release published after the last background
+     * check (it used to, so a new version only showed after a manual check).
      */
     fun autoCheckOnce() {
         if (autoCheckStarted) return
@@ -61,8 +65,6 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
             _state.value = UpdateState.UpdateAvailable(pending)
             return
         }
-        val last = store?.updateLastCheckAt() ?: 0L
-        if (System.currentTimeMillis() - last < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return
         checkInternal(manual = false)
     }
 
