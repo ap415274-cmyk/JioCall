@@ -1,24 +1,34 @@
 package com.pp.jiocall.jio
 
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.cert.X509Certificate
+import java.util.zip.GZIPInputStream
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
- * The router's HTTP, written by hand the way RusTone's `jiofiber.rs` writes it:
- * `Host:` is the bare host (no port), the only other header is
- * `Connection: close`, there is no `Accept`, `Accept-Encoding` or `User-Agent`,
- * redirects are not followed and the body is not decompressed. Jio routers are
- * strict about this — an ordinary HTTP client gets 403.
+ * The router's HTTP, written the way RusTone writes it, and kept free of
+ * Android types so it can be tested on the JVM.
  *
- * Kept free of Android types so it can be tested on the JVM.
+ *  * [get]: the hand-written request of RusTone's `https_get` — origin-form
+ *    path, bare `Host` (no port), `Connection: close`, no other headers.
+ *    The credentials service on port 8443 is strict about this.
+ *  * [getAccount]: `request_account` on port 8080 exactly as RusTone sends it
+ *    through `ureq` 3.4.2: origin-form path, `accept-encoding: gzip`,
+ *    `user-agent: ureq/3.4.2`, an `accept` header for any type, then
+ *    `host: host:port`, keep-alive. Some ONT models answer anything else
+ *    with 400.
+ *
+ * Redirects are not followed. The body is read by `Content-Length` or the
+ * final chunk, so keep-alive answers return at once; gzip answers are
+ * decoded when a router uses the gzip it was offered.
  */
 internal object RouterHttp {
 
@@ -32,6 +42,8 @@ internal object RouterHttp {
             headers.lastOrNull { it.first.equals(name, ignoreCase = true) }?.second
     }
 
+    /** `GET <path> HTTP/1.1`, `Host: <host>`, `Connection: close` — RusTone's
+     *  hand-written `https_get` request (port 8443). */
     fun get(
         host: String,
         port: Int,
@@ -41,6 +53,47 @@ internal object RouterHttp {
         ioTimeoutMs: Int = IO_TIMEOUT_MS,
     ): Response {
         val target = host.trim()
+        val head = StringBuilder()
+        head.append("GET $path HTTP/1.1\r\n")
+        head.append("Host: ${JioRouter.urlHost(target)}\r\n")
+        head.append("Connection: close\r\n")
+        for ((name, value) in headers) head.append("$name: $value\r\n")
+        head.append("\r\n")
+        return exchange(target, port, head.toString(), secure, ioTimeoutMs)
+    }
+
+    /** `request_account` on port 8080, byte for byte what RusTone sends through
+     *  `ureq` 3.4.2: origin-form path, then `accept-encoding: gzip`,
+     *  `user-agent: ureq/3.4.2`, an `accept` header for any type and
+     *  `host: host:port` (lowercase names, in that order), with no `Connection`
+     *  header (keep-alive). */
+    fun getAccount(
+        host: String,
+        port: Int,
+        path: String = "/request_account",
+        ioTimeoutMs: Int = IO_TIMEOUT_MS,
+    ): Response {
+        val target = host.trim()
+        val head = "GET $path HTTP/1.1\r\n" +
+            "accept-encoding: gzip\r\n" +
+            "user-agent: $RUSTONE_UREQ_AGENT\r\n" +
+            "accept: */*\r\n" +
+            "host: ${JioRouter.urlHost(target)}:$port\r\n" +
+            "\r\n"
+        return exchange(target, port, head, secure = false, ioTimeoutMs = ioTimeoutMs)
+    }
+
+    /** The `User-Agent` of `ureq` 3.4.2, the HTTP client RusTone depends on. */
+    const val RUSTONE_UREQ_AGENT = "ureq/3.4.2"
+
+    private fun exchange(
+        target: String,
+        port: Int,
+        head: String,
+        secure: Boolean,
+        ioTimeoutMs: Int,
+    ): Response {
+        if (target.isEmpty()) throw JioException("enter the router's address")
         val address = try {
             InetAddress.getByName(target)
         } catch (e: Exception) {
@@ -73,17 +126,12 @@ internal object RouterHttp {
         }
 
         try {
-            val head = StringBuilder()
-            head.append("GET $path HTTP/1.1\r\n")
-            head.append("Host: ${JioRouter.urlHost(target)}\r\n")
-            head.append("Connection: close\r\n")
-            for ((name, value) in headers) head.append("$name: $value\r\n")
-            head.append("\r\n")
             val output = socket.getOutputStream()
-            output.write(head.toString().toByteArray(Charsets.ISO_8859_1))
+            output.write(head.toByteArray(Charsets.ISO_8859_1))
             output.flush()
 
             // Routers often close without TLS's close_notify; what came is the answer.
+            // A keep-alive answer is whole at its Content-Length or final chunk.
             val input = socket.getInputStream()
             val collected = ByteArrayOutputStream()
             val buffer = ByteArray(8_192)
@@ -99,6 +147,7 @@ internal object RouterHttp {
                 }
                 if (read < 0) break
                 collected.write(buffer, 0, read)
+                if (responseComplete(collected.toByteArray())) break
             }
             val bytes = collected.toByteArray()
             if (bytes.isEmpty()) throw JioException("no answer from $target")
@@ -113,7 +162,7 @@ internal object RouterHttp {
         }
     }
 
-    /** Reads the status line, headers and (chunked or plain) body. */
+    /** Reads the status line, headers and (chunked, gzipped or plain) body. */
     fun parseResponse(raw: ByteArray): Response {
         val text = String(raw, Charsets.ISO_8859_1)
         val split = text.indexOf("\r\n\r\n")
@@ -132,6 +181,15 @@ internal object RouterHttp {
             name.equals("Transfer-Encoding", ignoreCase = true) && value.contains("chunked", ignoreCase = true)
         }
         if (chunked) body = dechunk(body)
+        val gzipped = headers.any { (name, value) ->
+            name.equals("Content-Encoding", ignoreCase = true) && value.contains("gzip", ignoreCase = true)
+        }
+        if (gzipped && body.isNotEmpty()) {
+            // We advertise gzip in the ureq-style request; undo it when a router uses it.
+            body = runCatching {
+                GZIPInputStream(ByteArrayInputStream(body)).use { it.readBytes() }
+            }.getOrDefault(body)
+        }
         return Response(status, headers, String(body, Charsets.UTF_8))
     }
 
@@ -140,13 +198,8 @@ internal object RouterHttp {
         val out = ByteArrayOutputStream()
         var offset = 0
         while (offset < body.size) {
-            var lineEnd = offset
-            while (lineEnd + 1 < body.size &&
-                !(body[lineEnd] == '\r'.code.toByte() && body[lineEnd + 1] == '\n'.code.toByte())
-            ) {
-                lineEnd++
-            }
-            if (lineEnd + 1 >= body.size) break
+            val lineEnd = indexOfCrlf(body, offset)
+            if (lineEnd < 0) break
             val sizeText = String(body, offset, lineEnd - offset, Charsets.ISO_8859_1).substringBefore(';').trim()
             val size = sizeText.toIntOrNull(16) ?: break
             val start = lineEnd + 2
@@ -156,6 +209,74 @@ internal object RouterHttp {
             if (offset >= body.size) break
         }
         return out.toByteArray()
+    }
+
+    /** Whether [raw] already holds the whole answer: the header and the body
+     *  promised by `Content-Length` or a final chunk. An answer with neither
+     *  is whole only when the server closes the connection. */
+    private fun responseComplete(raw: ByteArray): Boolean {
+        val headEnd = indexOfHeaderEnd(raw)
+        if (headEnd < 0) return false
+        val head = String(raw, 0, headEnd, Charsets.ISO_8859_1)
+        val lines = head.split("\r\n")
+        val status = lines.firstOrNull().orEmpty().split(' ').getOrNull(1)?.toIntOrNull()
+        // 1xx, 204 and 304 answers carry no body.
+        if (status != null && (status in 100..199 || status == 204 || status == 304)) return true
+        val bodyStart = headEnd + 4
+        var contentLength = -1L
+        var chunked = false
+        for (line in lines.drop(1)) {
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val name = line.substring(0, colon).trim()
+            val value = line.substring(colon + 1).trim()
+            if (name.equals("Content-Length", ignoreCase = true)) {
+                contentLength = value.toLongOrNull() ?: -1L
+            } else if (name.equals("Transfer-Encoding", ignoreCase = true) &&
+                value.contains("chunked", ignoreCase = true)
+            ) {
+                chunked = true
+            }
+        }
+        if (chunked) {
+            var pos = bodyStart
+            while (true) {
+                val lineEnd = indexOfCrlf(raw, pos)
+                if (lineEnd < 0) return false
+                val sizeText = String(raw, pos, lineEnd - pos, Charsets.ISO_8859_1).substringBefore(';').trim()
+                val size = sizeText.toIntOrNull(16) ?: return false
+                pos = lineEnd + 2
+                if (size == 0) {
+                    // The final chunk is followed by an optional trailer and an empty line.
+                    while (true) {
+                        val end = indexOfCrlf(raw, pos)
+                        if (end < 0) return false
+                        if (end == pos) return true
+                        pos = end + 2
+                    }
+                }
+                pos += size + 2
+                if (pos > raw.size) return false
+            }
+        }
+        if (contentLength >= 0) return raw.size - bodyStart >= contentLength
+        return false
+    }
+
+    private fun indexOfHeaderEnd(raw: ByteArray): Int {
+        for (i in 0..raw.size - 4) {
+            if (raw[i] == '\r'.code.toByte() && raw[i + 1] == '\n'.code.toByte() &&
+                raw[i + 2] == '\r'.code.toByte() && raw[i + 3] == '\n'.code.toByte()
+            ) return i
+        }
+        return -1
+    }
+
+    private fun indexOfCrlf(raw: ByteArray, from: Int): Int {
+        for (i in from..raw.size - 2) {
+            if (raw[i] == '\r'.code.toByte() && raw[i + 1] == '\n'.code.toByte()) return i
+        }
+        return -1
     }
 
     private fun isLocalAddress(address: InetAddress): Boolean {

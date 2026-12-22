@@ -74,7 +74,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.19-release.apk`](releases/JioCall-v1.19-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.20-release.apk`](releases/JioCall-v1.20-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -134,6 +134,12 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.20
+- **"Connect JioFiber/AirFiber" 400 error fixed**: Some ONT routers answered `192.168.29.1 answered 400` on other users' fiber, while the same code worked on the test fiber. The router wants the request that RusTone sends. The app now sends `request_account` with exactly the same bytes as RusTone's HTTP client (`ureq` 3.4.2): `GET /request_account HTTP/1.1`, then `accept-encoding: gzip`, `user-agent: ureq/3.4.2`, an `accept` header for any type and `host: <router>:8080`, with no `Connection` header. If an ONT still says 400, the app retries the old bare-host request once.
+- **Router replies read to the end**: The reply reader now stops at `Content-Length` or the final chunk, so a keep-alive answer does not hang, and gzip answers are decoded.
+- **Clearer error text**: When a router still refuses, the message shows its status and the first part of its reply, plus a hint about the Wi-Fi network.
+- **Verification**: `RouterHttpTest` (8 tests, one compares the exact request bytes) and `RequestAccountErrorTest` (4 tests) pass. A fake strict ONT on `emulator-5554` returned 200 to the first request, and the real JioFiber ONT `192.168.29.1` still found its voice line. The ONT of the affected user was not available, so that case is untested.
 
 ### What's New in v1.19
 - **Background update checks no longer need a SIP account.** Every trip to the background (Home button, switching apps) now checks GitHub for a new release and posts an update notification — previously the check was skipped entirely unless you had a registered account with the background service enabled, so account-less users only ever learned about updates by opening Settings.

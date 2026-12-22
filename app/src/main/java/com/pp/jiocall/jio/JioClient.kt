@@ -17,8 +17,9 @@ import java.util.Locale
 /**
  * Talking to a JioFiber/AirFiber router for SIP credentials.
  *
- * The requests themselves live in [RouterHttp]: hand-written HTTP/1.1, byte
- * for byte what RusTone sends, because the router refuses anything else. The
+ * The requests themselves live in [RouterHttp], byte for byte what RusTone
+ * sends: `request_account` on port 8080 like its `ureq` HTTP client, the
+ * credentials service on port 8443 like its hand-written HTTPS request. The
  * credentials service uses HTTPS with the router's self-signed certificate, so
  * its TLS accepts any certificate: these requests only ever go to the router
  * on the local network. Everything blocks, so it runs on IO.
@@ -129,12 +130,7 @@ class JioClient(private val context: Context) {
         var lastError: JioException? = null
         for (attempt in 0 until 3) {
             try {
-                val answer = RouterHttp.get(
-                    target,
-                    JioRouter.ACCOUNT_PORT,
-                    "/request_account",
-                    ioTimeoutMs = ioTimeoutMs,
-                )
+                val answer = RouterHttp.getAccount(target, JioRouter.ACCOUNT_PORT, ioTimeoutMs = ioTimeoutMs)
                 response = answer
                 if (answer.status !in 500..599 || attempt == 2) break
             } catch (e: JioException) {
@@ -144,9 +140,28 @@ class JioClient(private val context: Context) {
             delay(250L * (attempt + 1))
         }
         val answer = response ?: throw lastError ?: JioException("$target did not answer")
-        if (answer.status !in 200..299) throw JioException("$target answered ${answer.status}", answer.status)
-        JioRouter.parseRouterAccount(answer.body)
+        val resolved = if (answer.status == 400) bareHostRetry(target, ioTimeoutMs) ?: answer else answer
+        if (resolved.status !in 200..299) {
+            throw JioException(requestAccountError(target, resolved.status, resolved.body), resolved.status)
+        }
+        JioRouter.parseRouterAccount(resolved.body)
             ?: throw JioException("$target has no SIP voice line")
+    }
+
+    /** The old hand-written request (bare `Host`, `Connection: close`), tried
+     *  only when the RusTone/`ureq` request gets 400, for an ONT that wants
+     *  the other shape. Returns null when it also says 400 (or cannot be
+     *  sent), so the caller reports the original answer. */
+    private suspend fun bareHostRetry(target: String, ioTimeoutMs: Int): RouterHttp.Response? {
+        val answer = runCatching {
+            RouterHttp.get(
+                target,
+                JioRouter.ACCOUNT_PORT,
+                "/request_account",
+                ioTimeoutMs = ioTimeoutMs,
+            )
+        }.getOrNull() ?: return null
+        return answer.takeIf { it.status != 400 }
     }
 
     /** What a credentials request got. */
@@ -301,13 +316,27 @@ class JioClient(private val context: Context) {
         return lastResponse ?: throw lastError ?: JioException("the router did not answer")
     }
 
-    private fun detailSuffix(body: String): String {
-        val text = shortDetail(body)
-        return if (text.isEmpty()) "" else ": $text"
-    }
+}
 
-    private fun shortDetail(body: String): String {
-        val text = body.trim().replace(Regex("\\s+"), " ")
-        return if (text.isEmpty() || text.length > 200) "" else text
+/** What `request_account` failures tell the person holding the phone: the
+ *  status, the router's own words, and — for the ONT models that answer the
+ *  normal request 400 — what to do about it. */
+internal fun requestAccountError(target: String, status: Int, body: String): String {
+    val hint = when (status) {
+        400 -> ". Something answered, but not like a Jio voice router: make sure the phone is on the " +
+            "JioFiber/AirFiber Wi-Fi (not mobile data or a guest network) and that this address opens " +
+            "your ONT's page in a browser"
+        else -> ""
     }
+    return "$target answered $status${detailSuffix(body)}$hint"
+}
+
+private fun detailSuffix(body: String): String {
+    val text = shortDetail(body)
+    return if (text.isEmpty()) "" else ": $text"
+}
+
+private fun shortDetail(body: String): String {
+    val text = body.trim().replace(Regex("\\s+"), " ")
+    return if (text.isEmpty() || text.length > 200) "" else text
 }
