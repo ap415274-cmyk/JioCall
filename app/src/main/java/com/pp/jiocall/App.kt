@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.UserManager
 import android.provider.ContactsContract
 import android.util.Log
@@ -392,14 +393,19 @@ class App : Application() {
         isUiForeground = false
         if (pausedForTest) return
         reloadFromStoreIfNeeded()
-        if (settingsFlow.value.backgroundService && accountsFlow.value.any { it.enabled }) {
-            checkForUpdateInBackground()
-        }
+        // Every trip to the background is a check opportunity, independent of
+        // accounts and settings: update notices must not depend on owning a
+        // registered SIP line. The five-minute floor inside the check keeps
+        // this free, and CallService's loop covers the waiting-for-calls case.
+        checkForUpdateInBackground()
     }
 
     /**
-     * Checks GitHub while the app waits for incoming calls in the background.
-     * Runs at most once every six hours and posts one update notification.
+     * Checks GitHub while the app is in the background (app backgrounded,
+     * CallService's 5-minute loop, or the 15-minute Doze keep-alive heartbeat)
+     * and posts one update notification per newer version. Runs at most once
+     * every [UpdateChecker.AUTO_CHECK_INTERVAL_MS] (5 min); a failure retries
+     * after [UpdateChecker.RETRY_INTERVAL_MS] (1 h).
      */
     fun checkForUpdateInBackground() {
         if (pausedForTest || isUiForeground) return
@@ -413,7 +419,20 @@ class App : Application() {
                 if (now - last < UpdateChecker.AUTO_CHECK_INTERVAL_MS) return@withLock
                 val version = UpdateChecker.installedVersionName(this@App)
                 if (version.isBlank()) return@withLock
-                val result = UpdateChecker.checkLatest(version)
+                // The Doze heartbeat releases its wake lock as soon as the
+                // recovery probe finishes; hold our own so the device cannot
+                // suspend the process mid-request and abort the check.
+                val wakeLock = getSystemService(PowerManager::class.java)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JioCall::BackgroundUpdateCheck")
+                    ?.apply {
+                        setReferenceCounted(false)
+                        acquire(30_000L)
+                    }
+                val result = try {
+                    UpdateChecker.checkLatest(version)
+                } finally {
+                    runCatching { wakeLock?.release() }
+                }
                 result.fold(
                     onSuccess = { info ->
                         store.setUpdateLastCheckAt(now)

@@ -74,7 +74,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.18-release.apk`](releases/JioCall-v1.18-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.19-release.apk`](releases/JioCall-v1.19-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -134,6 +134,12 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.19
+- **Background update checks no longer need a SIP account.** Every trip to the background (Home button, switching apps) now checks GitHub for a new release and posts an update notification — previously the check was skipped entirely unless you had a registered account with the background service enabled, so account-less users only ever learned about updates by opening Settings.
+- **Doze-proof background checks.** The background check now holds a short partial wake lock, so the 15-minute keep-alive heartbeat can no longer let the device suspend the process mid-request and silently abort the check.
+- **Stale-pending fix (from `4fd76e1`)**: an app holding a saved older update (e.g. pending 1.17 after 1.18 shipped) now refreshes against GitHub and shows the newer release instead of being shadowed by the saved one; the refresh no longer blanks an already-showing dialog.
+- **Verification**: `testDebugUnitTest` + `lintDebug` pass. Live on `emulator-5554` with **no account configured**: open → GitHub → dialog; backgrounded after the 5-minute floor → update notification `id=45` posted, `update_notified_version=1.18` armed. Logcat clean.
 
 ### What's New in v1.18
 - **Update Check Overhaul**: The app now checks GitHub **every time it opens or returns to the foreground** (the old six-hour throttle could hide a brand-new release until you tapped *Check for updates* in Settings). While the background service waits for incoming calls, a dedicated **5-minute check loop** runs and posts an **update notification** — one per version — so you hear about a new release even if you never open the app.
