@@ -107,6 +107,14 @@ class Store(context: Context) {
         prefs.edit().putBoolean(KEY_STORAGE_ASK_DISMISSED, dismissed).apply()
     }
 
+    fun isBatteryPromptDismissed(): Boolean = synchronized(lock) {
+        prefs.getBoolean(KEY_BATTERY_ASK_DISMISSED, false)
+    }
+
+    fun setBatteryPromptDismissed(dismissed: Boolean = true) = synchronized(lock) {
+        prefs.edit().putBoolean(KEY_BATTERY_ASK_DISMISSED, dismissed).apply()
+    }
+
     fun clearCalls() {
         val paths = synchronized(lock) {
             val saved = loadCalls().mapNotNull { it.recordingPath }.distinct()
@@ -203,6 +211,7 @@ class Store(context: Context) {
         const val KEY_CONTACTS = "contacts"
         const val KEY_FULL_SCREEN_ASK_DISMISSED = "full_screen_ask_dismissed"
         const val KEY_STORAGE_ASK_DISMISSED = "storage_ask_dismissed"
+        const val KEY_BATTERY_ASK_DISMISSED = "battery_ask_dismissed"
         const val KEY_UPDATE_LAST_CHECK_AT = "update_last_check_at"
         const val KEY_UPDATE_NOTIFIED_VERSION = "update_notified_version"
         const val KEY_UPDATE_PENDING = "update_pending"

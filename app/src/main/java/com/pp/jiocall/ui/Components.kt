@@ -1,7 +1,10 @@
 package com.pp.jiocall.ui
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -31,6 +34,9 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -39,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,6 +95,7 @@ fun GooglePhoneSearchBar(
 ) {
     val context = LocalContext.current
     var menuExpanded by remember { mutableStateOf(false) }
+    var showSupportDialog by remember { mutableStateOf(false) }
 
     val speechLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -272,11 +280,89 @@ fun GooglePhoneSearchBar(
                             onOpenSettings()
                         },
                     )
+                    SupportUsMenuItem(isDark = isDark) {
+                        menuExpanded = false
+                        showSupportDialog = true
+                    }
                     extraMenuItems?.invoke { menuExpanded = false }
+                }
+                if (showSupportDialog) {
+                    SupportUsDialog(onDismiss = { showSupportDialog = false })
                 }
             }
         }
     }
+}
+
+/** GitHub repository opened from the "Support Us" dialog. */
+private const val REPO_URL = "https://github.com/ap415274-cmyk/JioCall"
+
+/** Overflow-menu entry that opens the "Star us" popup. */
+@Composable
+fun SupportUsMenuItem(isDark: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text("Support Us", color = GooglePhoneColors.textPrimary(isDark)) },
+        leadingIcon = {
+            Icon(Icons.Default.Star, contentDescription = null, tint = Color(0xFFFFC107))
+        },
+        onClick = onClick,
+    )
+}
+
+/** "Star us" popup asking the user to star the GitHub repository. */
+@Composable
+fun SupportUsDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Star,
+                    contentDescription = null,
+                    tint = Color(0xFFFFC107),
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Star us ⭐")
+            }
+        },
+        text = {
+            Text(
+                "If JioCall has been useful to you, please star the repository on GitHub. " +
+                    "It helps others discover the project and keeps development going.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL))
+                    runCatching { context.startActivity(intent) }.onFailure {
+                        Toast.makeText(context, "Couldn't open the repo link", Toast.LENGTH_SHORT).show()
+                    }
+                },
+            ) {
+                Text("Open GitHub Repo")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Not now") }
+        },
+    )
+}
+
+/** Opens the system prompt that lets the user exempt JioCall from battery optimisation. */
+fun openBatteryOptimizationSettings(context: Context): Boolean {
+    val request = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.fromParts("package", context.packageName, null)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    if (runCatching { context.startActivity(request) }.isSuccess) return true
+    val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return runCatching { context.startActivity(fallback) }.isSuccess
 }
 
 @Composable

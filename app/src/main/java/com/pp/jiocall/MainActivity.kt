@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
@@ -109,6 +110,7 @@ import com.pp.jiocall.ui.RecentsScreen
 import com.pp.jiocall.ui.SettingsScreen
 import com.pp.jiocall.ui.UpdateDialogHost
 import com.pp.jiocall.ui.UpdateViewModel
+import com.pp.jiocall.ui.openBatteryOptimizationSettings
 import com.pp.jiocall.ui.components.OngoingCallBanner
 import com.pp.jiocall.ui.theme.JioCallTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -137,7 +139,21 @@ class MainActivity : ComponentActivity() {
                 var showStorageAsk by rememberSaveable { mutableStateOf(false) }
                 var pendingFullScreenAfterStorage by rememberSaveable { mutableStateOf(false) }
                 var showFullScreenAsk by rememberSaveable { mutableStateOf(false) }
+                var showBatteryAsk by rememberSaveable { mutableStateOf(false) }
+                var pendingBatteryAfterFullScreen by rememberSaveable { mutableStateOf(false) }
                 var permissionsChecked by remember { mutableStateOf(false) }
+                // Battery optimisation can stop incoming calls in the background.
+                fun askBatteryIfNeeded() {
+                    val pm = context.getSystemService(PowerManager::class.java)
+                    val dismissed = app?.store?.isBatteryPromptDismissed() == true
+                    if (pm != null && !pm.isIgnoringBatteryOptimizations(context.packageName) && !dismissed) {
+                        showBatteryAsk = true
+                    }
+                }
+                fun dismissBatteryAsk() {
+                    showBatteryAsk = false
+                    app?.store?.setBatteryPromptDismissed(true)
+                }
                 // Android 14+ blocks full-screen incoming call pop-ups until the user allows them.
                 fun askFullScreenIfNeeded() {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -145,8 +161,10 @@ class MainActivity : ComponentActivity() {
                         val dismissed = app?.store?.isFullScreenPromptDismissed() == true
                         if (nm != null && !nm.canUseFullScreenIntent() && !dismissed) {
                             showFullScreenAsk = true
+                            return
                         }
                     }
+                    askBatteryIfNeeded()
                 }
                 fun askStorageOrNext() {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -175,6 +193,10 @@ class MainActivity : ComponentActivity() {
                         if (event == Lifecycle.Event.ON_RESUME && pendingFullScreenAfterStorage) {
                             pendingFullScreenAfterStorage = false
                             askFullScreenIfNeeded()
+                        }
+                        if (event == Lifecycle.Event.ON_RESUME && pendingBatteryAfterFullScreen) {
+                            pendingBatteryAfterFullScreen = false
+                            askBatteryIfNeeded()
                         }
                     }
                     activityLifecycle.lifecycle.addObserver(observer)
@@ -276,6 +298,7 @@ class MainActivity : ComponentActivity() {
                         onDismissRequest = {
                             showFullScreenAsk = false
                             app?.store?.setFullScreenPromptDismissed(true)
+                            askBatteryIfNeeded()
                         },
                         title = { Text("Allow full-screen call alerts") },
                         text = {
@@ -288,6 +311,7 @@ class MainActivity : ComponentActivity() {
                             TextButton(
                                 onClick = {
                                     showFullScreenAsk = false
+                                    pendingBatteryAfterFullScreen = true
                                     runCatching {
                                         context.startActivity(
                                             Intent(
@@ -304,8 +328,32 @@ class MainActivity : ComponentActivity() {
                                 onClick = {
                                     showFullScreenAsk = false
                                     app?.store?.setFullScreenPromptDismissed(true)
+                                    askBatteryIfNeeded()
                                 },
                             ) { Text("Not now") }
+                        },
+                    )
+                }
+                if (showBatteryAsk) {
+                    AlertDialog(
+                        onDismissRequest = { dismissBatteryAsk() },
+                        title = { Text("Allow background call alerts") },
+                        text = {
+                            Text(
+                                "To keep JioCall ready for incoming calls in the background, allow JioCall to ignore battery optimisation. " +
+                                    "Tap Allow, then allow JioCall to always run in the background.",
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    showBatteryAsk = false
+                                    openBatteryOptimizationSettings(context)
+                                },
+                            ) { Text("Allow") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { dismissBatteryAsk() }) { Text("Not now") }
                         },
                     )
                 }

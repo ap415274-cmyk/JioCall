@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -428,6 +429,47 @@ fun SettingsScreen(
                         color = if (canFullScreen) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
                     )
                 }
+            }
+        }
+
+        val pm = remember(context) { context.getSystemService(PowerManager::class.java) }
+        var ignoringBattery by remember {
+            mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) == true)
+        }
+        val batteryLifecycle = LocalLifecycleOwner.current
+        DisposableEffect(batteryLifecycle, pm) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                }
+            }
+            batteryLifecycle.lifecycle.addObserver(observer)
+            onDispose { batteryLifecycle.lifecycle.removeObserver(observer) }
+        }
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 6.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            onClick = {
+                if (!openBatteryOptimizationSettings(context)) {
+                    Toast.makeText(context, "Open App info > Battery to allow background use", Toast.LENGTH_SHORT).show()
+                }
+            },
+        ) {
+            Column(Modifier.padding(14.dp)) {
+                Text("Background call alerts (battery)", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = if (ignoringBattery) {
+                        "Allowed — incoming calls can work in the background"
+                    } else {
+                        "Permission required — tap to allow background incoming calls"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (ignoringBattery) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                )
             }
         }
 

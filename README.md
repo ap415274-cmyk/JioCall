@@ -74,7 +74,7 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
 
 ## Download & Install
 
-1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.20-release.apk`](releases/JioCall-v1.20-release.apk)).
+1. Download the signed release APK from [**GitHub Releases**](https://github.com/ap415274-cmyk/JioCall/releases/latest) (or directly from [`releases/JioCall-v1.21-release.apk`](releases/JioCall-v1.21-release.apk)).
 2. Install on Android **9.0 (API 28)** or newer (`arm64-v8a`, `armeabi-v7a`, or `x86`).
 3. Connect to your **JioFiber / JioAirFiber** Wi-Fi network, open the app menu -> **Connect JioFiber/AirFiber**, and choose:
    - **Temporary (`eth`)**: Instant setup with no OTP (credentials auto-renew when needed).
@@ -129,11 +129,34 @@ If you're tired of bloated apps, dropped landline calls, missing recordings, or 
   - Supports silent in-call WAV recording saved to `Music/JioCall` (with seamless resumed-segment merging, inline playback, and sharing), RFC 2833/4733 DTMF, serialized Hold/Unhold & unmute mic recovery, Speaker/Mute controls, CPU/Wi-Fi active call wake locks ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), and ITU-T E-model MOS quality telemetry ([`CallQuality`](app/src/main/java/com/pp/jiocall/sip/CallQuality.kt)).
 - **Pure-Kotlin SIP/RTP Fallback Retained**: The original Kotlin signaling/RTP/AMR files ([`SipAccount`](app/src/main/java/com/pp/jiocall/sip/SipAccount.kt), [`RtpAudio`](app/src/main/java/com/pp/jiocall/sip/RtpAudio.kt), [`AmrCodec`](app/src/main/java/com/pp/jiocall/sip/AmrCodec.kt), [`JitterBuffer`](app/src/main/java/com/pp/jiocall/sip/JitterBuffer.kt), etc.) remain intact on disk and automatically run in non-native environments such as JVM unit tests.
 
+### VPN & Remote Tunnel Routing (NetBird / Tailscale / WireGuard)
+- **Call from anywhere**: When the phone is connected to the home network through a VPN tunnel (NetBird, Tailscale, WireGuard, OpenVPN or any Android VPN app), JioCall routes SIP and RTP through the tunnel automatically. The phone can use Wi-Fi or mobile data; the VPN must send `192.168.29.0/24` through the tunnel to the router.
+- **One-time home setup**: advertise the router subnet from one device at home with masquerade (NAT) on, for example:
+  ```bash
+  # NetBird routing peer
+  netbird up --network-route 192.168.29.0/24 --masquerade
+
+  # Tailscale subnet router (then approve the route in the Tailscale admin page)
+  tailscale up --advertise-routes=192.168.29.0/24
+  ```
+  On the phone, install the VPN app, join the same tailnet/network, and keep JioCall included in the VPN (not excluded in per-app settings).
+- **Kernel route aware**: The app connects a UDP socket to the proxy to ask the kernel which source IP and interface (Wi-Fi, Ethernet, cellular or `tun*` / `wt*` / `wg*` tunnel) reaches the router. That IP is put in REGISTER, Contact and SDP (`o=`, `c=` and `a=rtcp:` lines), and RTP sockets bind to `0.0.0.0` so media flows over any interface (same logic as jf-landline).
+- **Automatic switch**: JioCall watches default, Wi-Fi, VPN and cellular network callbacks plus a 60 s IP check. When the VPN starts, stops or gets a new tunnel IP, the app refreshes the PJSIP transports, reconnects the SIP session and puts the new tunnel / Wi-Fi IP into every SDP.
+- **Router discovery and credential renewal over VPN**: While any VPN is active, the app skips the local Wi-Fi gateway and probes `192.168.29.1` first, which the tunnel routes to the home router. JioFiber/AirFiber temporary credential renewal works over the same tunnel, so calls keep working away from home.
+
 ### Dialer UX & Diagnostics
 - **Material 3 Light & Dark Modes**: Smooth 3-tab pager (`Dial`, `Recents`, `Contacts`) with pre-cached pages (`beyondViewportPageCount = 2`) and GPU-driven Compose transitions.
 - **Collapsible SmartDial Pad**: Scrolling contact suggestions automatically glides the dialpad down into a floating dialpad button (matching **Recents** & **Contacts**) with a compact typed-number bar, long-press **Paste / Copy / Clear** (and tap-to-paste when empty) clipboard support, centered Call pill, T9 highlighted matches ([`SmartDial`](app/src/main/java/com/pp/jiocall/data/SmartDial.kt)), `libphonenumber` formatting, contact avatars, and WhatsApp shortcut (`com.whatsapp` / `com.whatsapp.w4b`).
 - **System Call Integration**: Full-screen dark caller/state-adaptive dynamic [`CallScreen`](app/src/main/java/com/pp/jiocall/ui/CallScreen.kt), swipe-to-answer/decline incoming controls ([`IncomingSlideControls`](app/src/main/java/com/pp/jiocall/ui/components/IncomingSlideControls.kt)), pre-answer Hold/Record guards, Android `CallStyle` notifications & missed-call alerts ([`CallService`](app/src/main/java/com/pp/jiocall/sip/CallService.kt)), per-contact [`CallHistoryScreen`](app/src/main/java/com/pp/jiocall/ui/CallHistoryScreen.kt), ongoing-call banner, proximity/CPU/Wi-Fi wake locks, and `tel:` / `sip:` deep links.
 - **Live SIP Packet Inspector**: Built-in [`DiagnosticsScreen`](app/src/main/java/com/pp/jiocall/ui/DiagnosticsScreen.kt) with TX/RX counters, filters, search, copy, and share.
+
+### What's New in v1.21
+- **Call over VPN away from home (NetBird / Tailscale / WireGuard / OpenVPN)**: the app asks the kernel routing table which source IP reaches `192.168.29.1`. That tunnel IP goes into REGISTER, Contact and SDP (`o=`, `c=` and `a=rtcp:` lines), and RTP sockets bind to `0.0.0.0`, so media flows over the tunnel. The phone can use Wi-Fi or mobile data while the VPN stays connected.
+- **Automatic switch**: JioCall watches default, Wi-Fi, VPN and cellular network callbacks plus a 60 s IP check. When the VPN starts, stops or gets a new tunnel IP, it refreshes the PJSIP transports, reconnects the SIP session and puts the new IP into every SDP. Every SDP rewrite covers the origin, connection and RTCP lines.
+- **Router setup and renewal over VPN**: while any VPN is active, the app skips the local Wi-Fi gateway and probes `192.168.29.1` first. JioFiber/AirFiber temporary credential renewal works over the same tunnel.
+- **Battery optimisation prompt and Settings card**: a new dialog and Settings card ask to exempt JioCall from battery optimisation, so incoming call alerts stay alive in the background.
+- **Support Us**: the overflow menu has a "Support Us" item with a dialog to star the GitHub repository.
+- **Verification**: unit tests pass. On a Samsung SM-G990B2 on home Wi-Fi with a NetBird tunnel to the home LAN, registration, a 199 test call INVITE, SDP and RTP all used the tunnel IP (`100.68.213.134`), and media went through `tun1`. The VPN on/off switch was not tested on the phone, and Tailscale/WireGuard were not tested on a phone.
 
 ### What's New in v1.20
 - **"Connect JioFiber/AirFiber" 400 error fixed**: Some ONT routers answered `192.168.29.1 answered 400` on other users' fiber, while the same code worked on the test fiber. The router wants the request that RusTone sends. The app now sends `request_account` with exactly the same bytes as RusTone's HTTP client (`ureq` 3.4.2): `GET /request_account HTTP/1.1`, then `accept-encoding: gzip`, `user-agent: ureq/3.4.2`, an `accept` header for any type and `host: <router>:8080`, with no `Connection` header. If an ONT still says 400, the app retries the old bare-host request once.
@@ -333,7 +356,7 @@ Declared in [`AndroidManifest.xml`](app/src/main/AndroidManifest.xml):
 - **Network & Local Provisioning**: `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `ACCESS_LOCAL_NETWORK` (Android 17+ local network access for LAN SIP servers; cleartext HTTP restricted in [`network_security_config.xml`](app/src/main/res/xml/network_security_config.xml) solely to local ONT endpoints `jiofiber.local.html`, `192.168.29.1`, `192.168.31.1`, and localhost/emulator).
 - **Audio, Video & Calls**: `RECORD_AUDIO`, `CAMERA`, `MODIFY_AUDIO_SETTINGS`, `BLUETOOTH_CONNECT`, `WAKE_LOCK`, `VIBRATE`, `MANAGE_OWN_CALLS`.
 - **Recordings & Storage**: `MANAGE_EXTERNAL_STORAGE` (optional, for saving directly to `Music/JioCall` with legacy `WRITE_EXTERNAL_STORAGE`/`READ_EXTERNAL_STORAGE` bounds), `READ_MEDIA_AUDIO`.
-- **Contacts, Notifications & Background Reliability**: `READ_CONTACTS`, `POST_NOTIFICATIONS`, `REQUEST_INSTALL_PACKAGES` (for in-app update installs), `USE_FULL_SCREEN_INTENT`, `FOREGROUND_SERVICE*`, `RECEIVE_BOOT_COMPLETED`.
+- **Contacts, Notifications & Background Reliability**: `READ_CONTACTS`, `POST_NOTIFICATIONS`, `REQUEST_INSTALL_PACKAGES` (for in-app update installs), `USE_FULL_SCREEN_INTENT`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `FOREGROUND_SERVICE*`, `RECEIVE_BOOT_COMPLETED`.
 
 ---
 

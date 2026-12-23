@@ -365,9 +365,21 @@ class App : Application() {
             val wifiRequest = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
                 .build()
+            // Android does not always send a default-network callback when a VPN comes
+            // up over Wi-Fi; watch the VPN transport too so SIP moves onto the tunnel.
+            val vpnRequest = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                .build()
+            // Calls outside the home Wi-Fi run over mobile data inside the VPN tunnel;
+            // watch cellular too so a data reconnect triggers SIP recovery.
+            val cellularRequest = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .build()
             val okDefault = runCatching { cm.registerDefaultNetworkCallback(newCallback()) }.isSuccess
             val okWifi = runCatching { cm.registerNetworkCallback(wifiRequest, newCallback()) }.isSuccess
-            if (okDefault || okWifi) {
+            val okVpn = runCatching { cm.registerNetworkCallback(vpnRequest, newCallback()) }.isSuccess
+            val okCell = runCatching { cm.registerNetworkCallback(cellularRequest, newCallback()) }.isSuccess
+            if (okDefault || okWifi || okVpn || okCell) {
                 lastUsableIpSignature = currentSipNetworkIpSignature(cm)
                 networkWatcherRegistered = true
             }
@@ -536,7 +548,7 @@ class App : Application() {
                     "Network state/link updated (IPs unchanged: $currentIpSig); verifying router credentials & SIP registration"
                 },
             )
-            runRecoveryCheck(clearNetworkBackoff = true, forceProbe = false, onNetworkChange = ipChanged)
+            runRecoveryCheck(clearNetworkBackoff = true, forceProbe = true, onNetworkChange = ipChanged)
         }
     }
 
@@ -547,9 +559,17 @@ class App : Application() {
                 refreshStaleCredentials(clearNetworkBackoff = false)
                 if (pausedForTest) break
                 engine.ensureHealthyRegistration(forceProbe = true)
+                checkNetworkRouteChanged()
                 delay(60_000)
             }
         }
+    }
+
+    /** Safety net for a VPN tunnel that is not the default network and sends no callback. */
+    private fun checkNetworkRouteChanged() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val current = currentSipNetworkIpSignature(cm)
+        if (shouldNotifyIpChange(lastUsableIpSignature, current)) scheduleNetworkRecovery()
     }
 
     /** Manually renews router credentials for [account], using the same host discovery,

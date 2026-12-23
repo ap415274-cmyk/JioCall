@@ -400,6 +400,18 @@ class SipAccount(
         val needsRegistrar = account.server.trim().isNotEmpty()
         val localIp = connection?.let { normalizeIp(it.localIp) }.orEmpty()
         val isLoopbackLocal = localIp == "::1" || localIp == "0:0:0:0:0:0:0:1" || localIp.startsWith("127.")
+        // When a VPN starts or stops, the kernel picks a new source IP for the route to
+        // the proxy/server. Reconnect so REGISTER, Contact and SDP carry that IP.
+        val (targetHost, targetPort) = account.signallingTarget()
+        val routeIp = if (localIp.isNotEmpty() && !isLoopbackLocal) {
+            LocalAddress.resolveIp(targetHost, targetPort)
+        } else {
+            ""
+        }
+        val routeChanged = routeIp.isNotEmpty() && !LocalAddress.sameAddress(routeIp, localIp)
+        val callInProgress = calls.values.any {
+            it.answered || it.state == CallState.DIALING || it.state == CallState.RINGING
+        }
         when {
             connection == null || connection.isClosed() || state == RegState.FAILED || state == RegState.UNREGISTERED -> {
                 synchronized(stateLock) {
@@ -410,6 +422,15 @@ class SipAccount(
                 start()
             }
             localIp.isNotEmpty() && !isLoopbackLocal && activeIps.isNotEmpty() && localIp !in activeIps -> {
+                synchronized(stateLock) {
+                    failures = 0
+                    restartJob?.cancel()
+                    restartJob = null
+                }
+                start()
+            }
+            routeChanged && !callInProgress -> {
+                Log.i("JioCall", "Network route changed for ${account.title()} ($localIp -> $routeIp); reconnecting")
                 synchronized(stateLock) {
                     failures = 0
                     restartJob?.cancel()
@@ -2491,6 +2512,10 @@ class SipAccount(
     private fun advertisedAddress(media: RtpAudio): String {
         val configured = account.publicAddr.trim()
         if (configured.isNotEmpty()) return media.advertisedAddress(configured)
+        // Prefer the IP the kernel routes from (VPN tunnel IP when the tunnel is active).
+        val (targetHost, targetPort) = account.signallingTarget()
+        val routeIp = LocalAddress.resolveIp(targetHost, targetPort)
+        if (routeIp.isNotEmpty()) return media.advertisedAddress(routeIp)
         val local = transport?.localIp?.trim().orEmpty()
         if (local.isNotEmpty() && local != "0.0.0.0") return media.advertisedAddress(local)
         val discovered = discoveredPublicAddr?.trim().orEmpty()

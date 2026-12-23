@@ -83,6 +83,34 @@ object Sdp {
      */
     private fun family(address: String): String = if (address.contains(':')) "IP6" else "IP4"
 
+    /**
+     * Replaces the local IPv4 address in the SDP origin (`o=`), connection
+     * (`c=`) and RTCP (`a=rtcp:`) lines with [ip]. `0.0.0.0` lines stay as they
+     * are (a paused or rejected stream). IPv6 SDP and an empty [ip] are left
+     * unchanged.
+     *
+     * PJSIP builds the account's media address once, at account creation. When
+     * a VPN tunnel (NetBird, Tailscale, WireGuard, ...) starts or stops later,
+     * the kernel route changes to a new source IP; this puts that IP into every
+     * SDP the app sends or answers, so media flows over the current interface.
+     */
+    fun rewriteLocalAddress(sdp: String, ip: String): String {
+        val clean = ip.trim()
+        if (clean.isEmpty() || clean.contains(':')) return sdp
+        val patterns = listOf(
+            Regex("(?m)^(o=\\S+ \\S+ \\S+ IN IP4 )(\\S+)"),
+            Regex("(?m)^(c=IN IP4 )(\\S+)"),
+            Regex("(?m)^(a=rtcp:\\d+ IN IP4 )(\\S+)"),
+        )
+        var out = sdp
+        for (pattern in patterns) {
+            out = pattern.replace(out) { match ->
+                if (match.groupValues[2] == "0.0.0.0") match.value else "${match.groupValues[1]}$clean"
+            }
+        }
+        return out
+    }
+
     fun offer(
         address: String,
         port: Int,

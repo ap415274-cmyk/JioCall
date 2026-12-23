@@ -159,6 +159,7 @@ fun DialerScreen(
         }
     }
     var menuExpanded by remember { mutableStateOf(false) }
+    var showSupportDialog by remember { mutableStateOf(false) }
     var accountMenuExpanded by remember { mutableStateOf(false) }
     var clipboardMenuExpanded by remember { mutableStateOf(false) }
     var clipboardCandidate by remember { mutableStateOf("") }
@@ -407,6 +408,13 @@ fun DialerScreen(
                                 onOpenSettings()
                             },
                         )
+                        SupportUsMenuItem(isDark = isDark) {
+                            menuExpanded = false
+                            showSupportDialog = true
+                        }
+                    }
+                    if (showSupportDialog) {
+                        SupportUsDialog(onDismiss = { showSupportDialog = false })
                     }
                 }
             }

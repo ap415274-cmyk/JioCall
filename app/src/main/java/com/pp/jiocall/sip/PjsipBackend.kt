@@ -1424,8 +1424,19 @@ internal class PjsipAccountSession(
                     accCfg.mwiConfig.enabled = true
                 }
 
-                accCfg.mediaConfig.transportConfig.publicAddress =
-                    if (!PjsipRuntime.stunConfigured) cfgAccount.publicAddr.trim() else ""
+                val configuredPublic = if (!PjsipRuntime.stunConfigured) cfgAccount.publicAddr.trim() else ""
+                // Over a VPN tunnel the router must see the tunnel IP in SDP, like jf-landline.
+                // The kernel routing table picks the source IP towards the SIP proxy/server.
+                // If the route changes after this, onCallSdpCreated() rewrites the SDP.
+                val routeIp = if (configuredPublic.isEmpty() && !cfgAccount.ipVersion.usesIpv6 && !cfgAccount.ice) {
+                    val (targetHost, targetPort) = cfgAccount.signallingTarget()
+                    LocalAddress.resolveIp(targetHost, targetPort)
+                } else {
+                    ""
+                }
+                accCfg.mediaConfig.transportConfig.publicAddress = configuredPublic.ifEmpty { routeIp }
+                // Empty bound address binds RTP sockets to 0.0.0.0, so media can flow
+                // through Wi-Fi, Ethernet, cellular or a VPN tunnel interface.
                 accCfg.mediaConfig.transportConfig.boundAddress = ""
                 // Match RusTone / PJSIP default RTP port base (4000, outside Android's ephemeral range)
                 // instead of hardcoded 52000; match streamKa=false and lockCodec=true so IMS SBCs
@@ -1892,8 +1903,27 @@ internal class PjsipAccountSession(
         override fun onCallSdpCreated(prm: OnCallSdpCreatedParam?) {
             val sdp = prm?.sdp ?: return
             val whole = sdp.wholeSdp ?: return
-            if (whole.contains("a=X-nat:0")) {
-                sdp.wholeSdp = whole.replace("a=X-nat:0\r\n", "").replace("a=X-nat:0\n", "")
+            var updated = whole
+            if (updated.contains("a=X-nat:0")) {
+                updated = updated.replace("a=X-nat:0\r\n", "").replace("a=X-nat:0\n", "")
+            }
+            val cfgAccount = account
+            if (!PjsipRuntime.stunConfigured &&
+                cfgAccount.publicAddr.trim().isEmpty() &&
+                !cfgAccount.ipVersion.usesIpv6 &&
+                !cfgAccount.ice
+            ) {
+                // Resolve on every SDP so a VPN that starts or stops after registration
+                // still advertises the current tunnel / Wi-Fi IP in the origin, connection
+                // and RTCP lines.
+                val (targetHost, targetPort) = cfgAccount.signallingTarget()
+                val ip = LocalAddress.resolveIp(targetHost, targetPort)
+                if (ip.isNotEmpty()) {
+                    updated = Sdp.rewriteLocalAddress(updated, ip)
+                }
+            }
+            if (updated != whole) {
+                sdp.wholeSdp = updated
             }
         }
 

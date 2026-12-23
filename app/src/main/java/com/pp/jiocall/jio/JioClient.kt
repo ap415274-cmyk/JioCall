@@ -52,8 +52,16 @@ class JioClient(private val context: Context) {
      *  never be the only or first choice. */
     fun candidates(): List<String> {
         val hosts = mutableListOf<String>()
-        gateway()?.let { hosts += it }
-        hosts += JioRouter.ROUTER_FALLBACK_IPS
+        val manager = runCatching { context.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        if (hasVpn(manager)) {
+            // Over a VPN the router is reached through the tunnel route (192.168.29.0/24),
+            // so try the Jio addresses before a possibly foreign Wi-Fi gateway.
+            hosts += JioRouter.ROUTER_FALLBACK_IPS
+            gateway()?.let { hosts += it }
+        } else {
+            gateway()?.let { hosts += it }
+            hosts += JioRouter.ROUTER_FALLBACK_IPS
+        }
         hosts += JioRouter.ROUTER_NAME
         return hosts.distinct()
     }
@@ -78,6 +86,18 @@ class JioClient(private val context: Context) {
             ipv4Gateway(manager, active)?.let { return it }
         }
         return null
+    }
+
+    /** True when any VPN network is active (NetBird, WireGuard, Tailscale and so on). */
+    private fun hasVpn(manager: ConnectivityManager?): Boolean {
+        if (manager == null) return false
+        @Suppress("DEPRECATION")
+        val networks = runCatching { manager.allNetworks }.getOrNull().orEmpty()
+        return networks.any { net ->
+            runCatching {
+                manager.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }.getOrDefault(false)
+        }
     }
 
     private fun ipv4Gateway(manager: ConnectivityManager, network: Network): String? {
@@ -324,8 +344,8 @@ class JioClient(private val context: Context) {
 internal fun requestAccountError(target: String, status: Int, body: String): String {
     val hint = when (status) {
         400 -> ". Something answered, but not like a Jio voice router: make sure the phone is on the " +
-            "JioFiber/AirFiber Wi-Fi (not mobile data or a guest network) and that this address opens " +
-            "your ONT's page in a browser"
+            "JioFiber/AirFiber Wi-Fi (not mobile data or a guest network), or the VPN is connected " +
+            "to the home network, and that this address opens your ONT's page in a browser"
         else -> ""
     }
     return "$target answered $status${detailSuffix(body)}$hint"
