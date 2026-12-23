@@ -19,7 +19,7 @@
 [![PJSIP](https://img.shields.io/badge/Native%20Engine-PJSIP%202.17%20(libpjsua2)-orange?style=flat-square)](#tech-stack--requirements)
 [![ISP Support](https://img.shields.io/badge/ISP%20Support-Jio%20%C2%B7%20Airtel%20%C2%B7%20BSNL%20%C2%B7%20Any%20SIP-0B5FFF?style=flat-square&logoColor=white)](#works-with-airtel-bsnl-and-any-sip-fiber)
 
-[Website](https://ap415274-cmyk.github.io/JioCall/) •
+[Website](https://jiocall.netlify.app/) •
 [Download APK](#download--install) •
 [Screenshots](#screenshots) •
 **[Works With Any Fiber](#works-with-airtel-bsnl-and-any-sip-fiber)** •
