@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://ap415274-cmyk.github.io/JioCall/sitemap.xml
+Sitemap: https://jiocall.netlify.app/sitemap.xml
